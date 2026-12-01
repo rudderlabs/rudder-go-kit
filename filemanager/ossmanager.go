@@ -27,13 +27,13 @@ import (
 )
 
 const (
-	ossRoleSessionName                 = "rudderstack-filemanager"
-	ossDefaultRoleSessionExpiration    = 3600
-	ossRoleSTSReadTimeoutMaxSeconds    = 30
-	ossRoleSTSConnectTimeoutMaxSeconds = 5
-	ossDeleteBatchSize                 = 1000
-	ossMaxListItems                    = 1000
-	ossMultipartAbortTimeout           = 30 * time.Second
+	ossRoleSessionName              = "rudderstack-filemanager"
+	ossDefaultRoleSessionExpiration = 3600
+	ossRoleSTSReadTimeoutMax        = 30 * time.Second
+	ossRoleSTSConnectTimeoutMax     = 5 * time.Second
+	ossDeleteBatchSize              = 1000
+	ossMaxListItems                 = 1000
+	ossMultipartAbortTimeout        = 30 * time.Second
 )
 
 // OSSConfig contains the destination settings for Alibaba Cloud OSS.
@@ -193,8 +193,8 @@ func newOSSManager(
 				SetRoleArn(ossConfig.IAMRoleARN).
 				SetRoleSessionName(ossConfig.RoleSessionName).
 				SetRoleSessionExpiration(roleSessionExpiration).
-				SetTimeout(ossCredentialTimeoutSeconds(defaultTimeout, ossRoleSTSReadTimeoutMaxSeconds)).
-				SetConnectTimeout(ossCredentialTimeoutSeconds(defaultTimeout, ossRoleSTSConnectTimeoutMaxSeconds))
+				SetTimeout(ossCredentialTimeoutMillis(defaultTimeout, ossRoleSTSReadTimeoutMax)).
+				SetConnectTimeout(ossCredentialTimeoutMillis(defaultTimeout, ossRoleSTSConnectTimeoutMax))
 			credentialConfig.ExternalId = &ossConfig.ExternalID
 			if endpoint := kitconf.GetStringVar("", "FileManager.ALIBABA_OSS.stsEndpoint"); endpoint != "" {
 				credentialConfig.SetSTSEndpoint(endpoint)
@@ -277,16 +277,14 @@ func validateOSSAlibabaEndpointHost(host string) error {
 	return fmt.Errorf("alibaba OSS endPoint must be an aliyuncs.com host: %s", host)
 }
 
-func ossCredentialTimeoutSeconds(defaultTimeoutFn func() time.Duration, maxSeconds int) int {
+// ossCredentialTimeoutMillis returns the STS timeout in milliseconds, the unit credentials-go
+// reads for ram_role_arn, kept between one second and limit.
+func ossCredentialTimeoutMillis(defaultTimeoutFn func() time.Duration, limit time.Duration) int {
 	timeout := defaultTimeout
 	if defaultTimeoutFn != nil {
 		timeout = defaultTimeoutFn()
 	}
-	seconds := int((timeout + time.Second - 1) / time.Second)
-	if seconds < 1 {
-		return 1
-	}
-	return min(seconds, maxSeconds)
+	return int(min(max(timeout, time.Second), limit).Milliseconds())
 }
 
 func (m *OSSManager) getClient() *oss.Client {
