@@ -7,7 +7,7 @@ import (
 )
 
 // Default private IP ranges in CIDR notation
-const DefaultPrivateIPRanges = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,169.254.0.0/16,fc00::/7,fe80::/10"
+const DefaultPrivateIPRanges = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,169.254.0.0/16,fc00::/7,fe80::/10,::1/128,0.0.0.0/8,::/128,100.64.0.0/10"
 
 // PrivateCidrRanges holds the default private IP ranges
 var DefaultPrivateCidrRanges CIDRs
