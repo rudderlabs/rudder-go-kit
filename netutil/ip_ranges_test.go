@@ -73,12 +73,37 @@ func TestCidrRanges_Contains(t *testing.T) {
 }
 
 func TestPrivateCidrRanges_Defaults(t *testing.T) {
-	// Test that the default PrivateCidrRanges contains a known private IP
-	require.True(t, DefaultPrivateCidrRanges.Contains(net.ParseIP("10.0.0.1")))
-	require.True(t, DefaultPrivateCidrRanges.Contains(net.ParseIP("192.168.1.1")))
-	require.True(t, DefaultPrivateCidrRanges.Contains(net.ParseIP("fc00::1")))
-	require.False(t, DefaultPrivateCidrRanges.Contains(net.ParseIP("8.8.8.8")))
-	require.False(t, DefaultPrivateCidrRanges.Contains(net.ParseIP("2001:4860:4860::8888"))) // Google DNS IPv6
+	tests := []struct {
+		ip   string
+		want bool
+	}{
+		{"10.0.0.1", true},
+		{"172.16.0.1", true},
+		{"192.168.1.1", true},
+		{"127.0.0.1", true},
+		{"169.254.169.254", true},
+		{"0.0.0.0", true},
+		{"0.1.2.3", true},
+		{"fc00::1", true},
+		{"fe80::1", true},
+		{"::1", true},
+		{"::", true},
+		{"::ffff:127.0.0.1", true},
+		{"100.64.0.1", true},
+		{"100.127.255.254", true},
+		{"100.128.0.1", false},
+		{"8.8.8.8", false},
+		{"1.0.0.1", false},
+		{"2001:4860:4860::8888", false},
+		{"::2", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.ip, func(t *testing.T) {
+			ip := net.ParseIP(tt.ip)
+			require.NotNil(t, ip)
+			require.Equal(t, tt.want, DefaultPrivateCidrRanges.Contains(ip))
+		})
+	}
 }
 
 func TestCidrRanges_String(t *testing.T) {
