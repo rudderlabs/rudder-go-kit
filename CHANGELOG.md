@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.86.2](https://github.com/rudderlabs/rudder-go-kit/compare/v0.86.1...v0.86.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* default private IP ranges miss loopback, unspecified and CGNAT addresses ([#1307](https://github.com/rudderlabs/rudder-go-kit/issues/1307)) ([54bae94](https://github.com/rudderlabs/rudder-go-kit/commit/54bae94407f9d61818d80fc625ed8c82e3f39f9f))
+
 ## [0.86.1](https://github.com/rudderlabs/rudder-go-kit/compare/v0.86.0...v0.86.1) (2026-12-02)
 
 
