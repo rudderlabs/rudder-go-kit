@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.86.1](https://github.com/rudderlabs/rudder-go-kit/compare/v0.86.0...v0.86.1) (2026-12-02)
+
+
+### Miscellaneous
+
+* **ci:** remove codecov ([#1295](https://github.com/rudderlabs/rudder-go-kit/issues/1295)) ([faab1c9](https://github.com/rudderlabs/rudder-go-kit/commit/faab1c9d1d4a3b8fcd4805f045fccf471d8c40b7))
+* **deps:** bump actions/create-github-app-token from 3.3.0 to 3.4.0 ([#1301](https://github.com/rudderlabs/rudder-go-kit/issues/1301)) ([3be5272](https://github.com/rudderlabs/rudder-go-kit/commit/3be527295ae98d23e8201e4a3117255c102a063b))
+* **deps:** bump actions/setup-go from 7.0.0 to 7.1.0 ([#1300](https://github.com/rudderlabs/rudder-go-kit/issues/1300)) ([d913369](https://github.com/rudderlabs/rudder-go-kit/commit/d913369108d4a23b4c9418a39d26981f55cb32e6))
+* **deps:** bump amannn/action-semantic-pull-request from 6.1.1 to 6.1.3 ([#1289](https://github.com/rudderlabs/rudder-go-kit/issues/1289)) ([72f8da2](https://github.com/rudderlabs/rudder-go-kit/commit/72f8da2c0889de25da9653319d931641255ff6e6))
+* **deps:** bump aws-actions/amazon-ecr-login from 2.1.7 to 2.2.0 ([#1302](https://github.com/rudderlabs/rudder-go-kit/issues/1302)) ([f0c60a5](https://github.com/rudderlabs/rudder-go-kit/commit/f0c60a58eddc46ac892680deccea2c9452568598))
+* **deps:** bump step-security/harden-runner from 2.22.2 to 2.23.0 ([#1303](https://github.com/rudderlabs/rudder-go-kit/issues/1303)) ([0ec3086](https://github.com/rudderlabs/rudder-go-kit/commit/0ec3086e9d2ae3d77746a14e2beff657bd8037f3))
+* **deps:** bump the all group across 1 directory with 23 updates ([#1306](https://github.com/rudderlabs/rudder-go-kit/issues/1306)) ([60c16ca](https://github.com/rudderlabs/rudder-go-kit/commit/60c16ca25e8dcfaae8095ecb6850216fca710ed8))
+* **deps:** bump the frequent group across 1 directory with 2 updates ([#1299](https://github.com/rudderlabs/rudder-go-kit/issues/1299)) ([387ac5e](https://github.com/rudderlabs/rudder-go-kit/commit/387ac5e05534c16b768c20fbe9b2bda0fe7885c5))
+* require Go 1.27.4 ([#1296](https://github.com/rudderlabs/rudder-go-kit/issues/1296)) ([18d7de7](https://github.com/rudderlabs/rudder-go-kit/commit/18d7de78f3ab74cff8280fd6de4322ec4f185db7))
+
 ## [0.86.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.85.0...v0.86.0) (2026-10-30)
 
 
