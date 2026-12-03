@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"slices"
 	"syscall"
@@ -53,6 +54,25 @@ func (c *ProducerConfig) defaults() {
 	}
 }
 
+// producerDialTimeout caps each producer dial attempt when a custom dialer is configured. The transport shares one
+// deadline across all bootstrap addresses, so without a per-attempt cap an unreachable address would consume it all.
+// It matches the timeout of the default dialer.
+const producerDialTimeout = 3 * time.Second
+
+// producerDial returns the transport's dial function. With a custom dialer and no SSH tunnel, each attempt is capped
+// at producerDialTimeout.
+func (c *Client) producerDial() func(ctx context.Context, network, address string) (net.Conn, error) {
+	dial := c.dialer.DialFunc
+	if c.config.Dialer == nil || c.config.SSHConfig != nil {
+		return dial
+	}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, producerDialTimeout)
+		defer cancel()
+		return dial(ctx, network, address)
+	}
+}
+
 // Producer provides a high-level API for producing messages to Kafka
 type Producer struct {
 	writer *kafka.Writer
@@ -65,7 +85,7 @@ func (c *Client) NewProducer(producerConf ProducerConfig) (*Producer, error) { /
 
 	transport := &kafka.Transport{
 		DialTimeout: c.config.DialTimeout,
-		Dial:        c.dialer.DialFunc,
+		Dial:        c.producerDial(),
 	}
 	if producerConf.ClientID != "" {
 		transport.ClientID = producerConf.ClientID

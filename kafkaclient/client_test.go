@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -927,6 +930,57 @@ func TestSSH(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "key-01", string(msg.Key))
 	require.Equal(t, "value-01", string(msg.Value))
+
+	// Check that the whole flow works through a custom dialer, which must only ever connect to the SSH host
+	t.Run("custom dialer", func(t *testing.T) {
+		dialer, dialed := recordingDialer(nil)
+		dc, err := New("tcp", []string{"kafka1:9092", "kafka2:9092", "kafka3:9092"}, Config{
+			Dialer: dialer,
+			SSHConfig: &SSHConfig{
+				User:       "linuxserver.io",
+				Host:       sshServerHost,
+				PrivateKey: string(privateKey),
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, dc.Ping(ctx))
+
+		topic := "TestSSH_custom_dialer"
+		require.Eventually(t, func() bool {
+			return tc.CreateTopic(ctx, topic, 1, 1) == nil
+		}, defaultTestTimeout, time.Second)
+
+		p, err := dc.NewProducer(ProducerConfig{
+			Logger:      newKafkaLogger(t, false),
+			ErrorLogger: newKafkaLogger(t, true),
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = p.Close(ctx)
+		})
+		pubCtx, pubCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer pubCancel()
+		require.Eventually(t, func() bool {
+			return p.Publish(pubCtx, Message{Key: []byte("key-02"), Value: []byte("value-02"), Topic: topic}) == nil
+		}, 30*time.Second, time.Second, "could not publish message")
+
+		rcvCtx, rcvCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer rcvCancel()
+		msg, err := dc.NewConsumer(topic, ConsumerConfig{}).Receive(rcvCtx)
+		require.NoError(t, err)
+		require.Equal(t, "key-02", string(msg.Key))
+		require.Equal(t, "value-02", string(msg.Value))
+
+		// the dialer sees the resolved IP of the SSH host, never a broker address
+		require.NotEmpty(t, dialed())
+		for _, addr := range dialed() {
+			_, port, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
+			require.Equal(t, strconv.Itoa(sshServer.Port), port)
+		}
+	})
 }
 
 func publishMessages(ctx context.Context, t *testing.T, p *Producer, noOfMessages int) {
@@ -980,4 +1034,135 @@ func (l *testLogger) Errorf(format string, args ...any) {
 
 func newKafkaLogger(t *testing.T, isErrorLogger bool) *KafkaLogger {
 	return &KafkaLogger{Logger: &testLogger{t}, IsErrorLogger: isErrorLogger}
+}
+
+// recordingDialer returns a dialer that records the addresses it is asked to connect to,
+// and fails the connection with refuseErr when it is not nil.
+func recordingDialer(refuseErr error) (*net.Dialer, func() []string) {
+	var (
+		mu    sync.Mutex
+		addrs []string
+	)
+	return &net.Dialer{
+		Control: func(_, address string, _ syscall.RawConn) error {
+			mu.Lock()
+			defer mu.Unlock()
+			addrs = append(addrs, address)
+			return refuseErr
+		},
+	}, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), addrs...)
+	}
+}
+
+// newTCPListener returns the address of a local listener that closes every connection right after accepting it.
+func newTCPListener(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	return l.Addr().String()
+}
+
+func TestCustomDialer(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("broker dial uses the dialer", func(t *testing.T) {
+		broker := newTCPListener(t)
+		dialer, dialed := recordingDialer(nil)
+
+		c, err := New("tcp", []string{broker}, Config{Dialer: dialer})
+		require.NoError(t, err)
+		require.NoError(t, c.Ping(ctx))
+		require.Equal(t, []string{broker}, dialed())
+	})
+
+	t.Run("refused broker dial fails the client", func(t *testing.T) {
+		broker := newTCPListener(t)
+		errRefused := errors.New("connection refused by dialer")
+		dialer, dialed := recordingDialer(errRefused)
+
+		c, err := New("tcp", []string{broker}, Config{Dialer: dialer})
+		require.NoError(t, err)
+		require.ErrorContains(t, c.Ping(ctx), errRefused.Error())
+		require.Equal(t, []string{broker}, dialed())
+	})
+
+	t.Run("ssh host dial uses the dialer", func(t *testing.T) {
+		privateKeyPath, _, err := keygen.NewRSAKeyPair(2048, keygen.SaveTo(t.TempDir()))
+		require.NoError(t, err)
+		privateKey, err := os.ReadFile(privateKeyPath)
+		require.NoError(t, err)
+
+		sshHost := newTCPListener(t)
+		dialer, dialed := recordingDialer(nil)
+
+		c, err := New("tcp", []string{"kafka:9092"}, Config{
+			Dialer:    dialer,
+			SSHConfig: &SSHConfig{User: "user", Host: sshHost, PrivateKey: string(privateKey)},
+		})
+		require.NoError(t, err)
+		// the SSH handshake fails since the listener is not an SSH server; the dial itself must have gone through the dialer
+		require.Error(t, c.Ping(ctx))
+		require.Equal(t, []string{sshHost}, dialed())
+	})
+
+	t.Run("refused ssh host dial fails the client", func(t *testing.T) {
+		privateKeyPath, _, err := keygen.NewRSAKeyPair(2048, keygen.SaveTo(t.TempDir()))
+		require.NoError(t, err)
+		privateKey, err := os.ReadFile(privateKeyPath)
+		require.NoError(t, err)
+
+		sshHost := newTCPListener(t)
+		errRefused := errors.New("connection refused by dialer")
+		dialer, dialed := recordingDialer(errRefused)
+
+		c, err := New("tcp", []string{"kafka:9092"}, Config{
+			Dialer:    dialer,
+			SSHConfig: &SSHConfig{User: "user", Host: sshHost, PrivateKey: string(privateKey)},
+		})
+		require.NoError(t, err)
+		require.ErrorContains(t, c.Ping(ctx), errRefused.Error())
+		require.Equal(t, []string{sshHost}, dialed())
+	})
+}
+
+func TestProducerDialCap(t *testing.T) {
+	healthy := newTCPListener(t)
+	blackholed := "192.0.2.1:9092"
+	dialer := &net.Dialer{
+		ControlContext: func(ctx context.Context, _, address string, _ syscall.RawConn) error {
+			if address == blackholed {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		},
+	}
+	c, err := New("tcp", []string{blackholed, healthy}, Config{Dialer: dialer})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	dial := c.producerDial()
+
+	start := time.Now()
+	_, err = dial(ctx, "tcp", blackholed)
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 10*time.Second)
+
+	conn, err := dial(ctx, "tcp", healthy)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
 }
