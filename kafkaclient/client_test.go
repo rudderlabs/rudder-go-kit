@@ -1085,3 +1085,32 @@ func TestCustomDialer(t *testing.T) {
 		require.Equal(t, []string{sshHost}, dialed())
 	})
 }
+
+func TestProducerDialCap(t *testing.T) {
+	healthy := newTCPListener(t)
+	blackholed := "192.0.2.1:9092"
+	dialer := &net.Dialer{
+		ControlContext: func(ctx context.Context, _, address string, _ syscall.RawConn) error {
+			if address == blackholed {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		},
+	}
+	c, err := New("tcp", []string{blackholed, healthy}, Config{Dialer: dialer})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	dial := c.producerDial()
+
+	start := time.Now()
+	_, err = dial(ctx, "tcp", blackholed)
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 10*time.Second)
+
+	conn, err := dial(ctx, "tcp", healthy)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+}

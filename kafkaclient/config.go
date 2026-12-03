@@ -54,7 +54,8 @@ type Config struct {
 	SASL        *SASL
 	SSHConfig   *SSHConfig
 	// Dialer opens the TCP connections to the brokers, or to the SSH host when SSHConfig is set.
-	// It replaces the default dialer's settings (e.g. DualStack, KeepAlive), so set them on it as needed.
+	// Its settings (e.g. KeepAlive) apply instead of the defaults, so set them as needed.
+	// Producer dials to the brokers are capped at 3s each, whatever Timeout the dialer has.
 	// When nil, the default dialer with DialTimeout is used.
 	Dialer *net.Dialer
 }
