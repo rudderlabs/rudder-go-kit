@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/segmentio/kafka-go/sasl"
@@ -52,6 +53,10 @@ type Config struct {
 	TLS         *TLS
 	SASL        *SASL
 	SSHConfig   *SSHConfig
+	// Dialer opens the TCP connections to the brokers, or to the SSH host when SSHConfig is set.
+	// It replaces the default dialer's settings (e.g. DualStack, KeepAlive), so set them on it as needed.
+	// When nil, the default dialer with DialTimeout is used.
+	Dialer *net.Dialer
 }
 
 type SSHConfig struct {

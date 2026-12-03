@@ -2,12 +2,15 @@ package sftp
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -305,4 +308,72 @@ func TestSFTP(t *testing.T) {
 
 	err = sftpManger.Download(remoteFilePath, baseDir)
 	require.Error(t, err, "cannot open remote file: file does not exist")
+}
+
+func TestNewFileManagerDialer(t *testing.T) {
+	privateKeyPath, _, err := keygen.NewRSAKeyPair(2048, keygen.SaveTo(t.TempDir()))
+	require.NoError(t, err)
+	privateKey, err := os.ReadFile(privateKeyPath)
+	require.NoError(t, err)
+
+	// a listener that closes every connection right after accepting it
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	host, portStr, err := net.SplitHostPort(l.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+
+	newConfig := func(refuseErr error) (*SSHConfig, func() []string) {
+		var (
+			mu    sync.Mutex
+			addrs []string
+		)
+		return &SSHConfig{
+			User:        "user",
+			HostName:    host,
+			Port:        port,
+			AuthMethod:  KeyAuth,
+			PrivateKey:  string(privateKey),
+			DialTimeout: 10 * time.Second,
+			Dialer: &net.Dialer{
+				Control: func(_, address string, _ syscall.RawConn) error {
+					mu.Lock()
+					defer mu.Unlock()
+					addrs = append(addrs, address)
+					return refuseErr
+				},
+			},
+		}, func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), addrs...)
+		}
+	}
+
+	t.Run("ssh host dial uses the dialer", func(t *testing.T) {
+		config, dialed := newConfig(nil)
+		// the SSH handshake fails since the listener is not an SSH server; the dial itself must have gone through the dialer
+		_, err := NewFileManager(config)
+		require.Error(t, err)
+		require.Equal(t, []string{l.Addr().String()}, dialed())
+	})
+
+	t.Run("refused ssh host dial fails the client", func(t *testing.T) {
+		errRefused := errors.New("connection refused by dialer")
+		config, dialed := newConfig(errRefused)
+		_, err := NewFileManager(config)
+		require.ErrorContains(t, err, errRefused.Error())
+		require.Equal(t, []string{l.Addr().String()}, dialed())
+	})
 }

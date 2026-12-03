@@ -46,6 +46,9 @@ func New(network string, addresses []string, conf Config) (*Client, error) {
 		DualStack: true,
 		Timeout:   conf.DialTimeout,
 	}
+	if conf.Dialer != nil {
+		dialer.DialFunc = conf.Dialer.DialContext
+	}
 
 	if conf.ClientID != "" {
 		dialer.ClientID = conf.ClientID
@@ -80,7 +83,7 @@ func New(network string, addresses []string, conf Config) (*Client, error) {
 		}
 
 		dialer.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
-			sshClient, err := ssh.Dial("tcp", conf.SSHConfig.Host, sshConfig)
+			sshClient, err := dialSSH(ctx, conf.Dialer, conf.SSHConfig.Host, sshConfig)
 			if err != nil {
 				return nil, fmt.Errorf("cannot dial SSH host %q: %w", conf.SSHConfig.Host, err)
 			}
@@ -148,4 +151,26 @@ func (c *Client) Ping(ctx context.Context) error {
 	return fmt.Errorf(
 		"could not dial any of the addresses %s/%s: %w", c.network, kafka.TCP(c.addresses...).String(), lastErr,
 	)
+}
+
+// dialSSH connects to the SSH host through d and performs the SSH handshake. When d is nil it uses ssh.Dial.
+func dialSSH(ctx context.Context, d *net.Dialer, addr string, config *ssh.ClientConfig) (*ssh.Client, error) {
+	if d == nil {
+		return ssh.Dial("tcp", addr, config)
+	}
+	if config.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, config.Timeout)
+		defer cancel()
+	}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return ssh.NewClient(c, chans, reqs), nil
 }

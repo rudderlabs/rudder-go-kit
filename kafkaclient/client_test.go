@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -980,4 +982,106 @@ func (l *testLogger) Errorf(format string, args ...any) {
 
 func newKafkaLogger(t *testing.T, isErrorLogger bool) *KafkaLogger {
 	return &KafkaLogger{Logger: &testLogger{t}, IsErrorLogger: isErrorLogger}
+}
+
+// recordingDialer returns a dialer that records the addresses it is asked to connect to,
+// and fails the connection with refuseErr when it is not nil.
+func recordingDialer(refuseErr error) (*net.Dialer, func() []string) {
+	var (
+		mu    sync.Mutex
+		addrs []string
+	)
+	return &net.Dialer{
+		Control: func(_, address string, _ syscall.RawConn) error {
+			mu.Lock()
+			defer mu.Unlock()
+			addrs = append(addrs, address)
+			return refuseErr
+		},
+	}, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), addrs...)
+	}
+}
+
+// newTCPListener returns the address of a local listener that closes every connection right after accepting it.
+func newTCPListener(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	return l.Addr().String()
+}
+
+func TestCustomDialer(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("broker dial uses the dialer", func(t *testing.T) {
+		broker := newTCPListener(t)
+		dialer, dialed := recordingDialer(nil)
+
+		c, err := New("tcp", []string{broker}, Config{Dialer: dialer})
+		require.NoError(t, err)
+		require.NoError(t, c.Ping(ctx))
+		require.Equal(t, []string{broker}, dialed())
+	})
+
+	t.Run("refused broker dial fails the client", func(t *testing.T) {
+		broker := newTCPListener(t)
+		errRefused := errors.New("connection refused by dialer")
+		dialer, dialed := recordingDialer(errRefused)
+
+		c, err := New("tcp", []string{broker}, Config{Dialer: dialer})
+		require.NoError(t, err)
+		require.ErrorContains(t, c.Ping(ctx), errRefused.Error())
+		require.Equal(t, []string{broker}, dialed())
+	})
+
+	t.Run("ssh host dial uses the dialer", func(t *testing.T) {
+		privateKeyPath, _, err := keygen.NewRSAKeyPair(2048, keygen.SaveTo(t.TempDir()))
+		require.NoError(t, err)
+		privateKey, err := os.ReadFile(privateKeyPath)
+		require.NoError(t, err)
+
+		sshHost := newTCPListener(t)
+		dialer, dialed := recordingDialer(nil)
+
+		c, err := New("tcp", []string{"kafka:9092"}, Config{
+			Dialer:    dialer,
+			SSHConfig: &SSHConfig{User: "user", Host: sshHost, PrivateKey: string(privateKey)},
+		})
+		require.NoError(t, err)
+		// the SSH handshake fails since the listener is not an SSH server; the dial itself must have gone through the dialer
+		require.Error(t, c.Ping(ctx))
+		require.Equal(t, []string{sshHost}, dialed())
+	})
+
+	t.Run("refused ssh host dial fails the client", func(t *testing.T) {
+		privateKeyPath, _, err := keygen.NewRSAKeyPair(2048, keygen.SaveTo(t.TempDir()))
+		require.NoError(t, err)
+		privateKey, err := os.ReadFile(privateKeyPath)
+		require.NoError(t, err)
+
+		sshHost := newTCPListener(t)
+		errRefused := errors.New("connection refused by dialer")
+		dialer, dialed := recordingDialer(errRefused)
+
+		c, err := New("tcp", []string{"kafka:9092"}, Config{
+			Dialer:    dialer,
+			SSHConfig: &SSHConfig{User: "user", Host: sshHost, PrivateKey: string(privateKey)},
+		})
+		require.NoError(t, err)
+		require.ErrorContains(t, c.Ping(ctx), errRefused.Error())
+		require.Equal(t, []string{sshHost}, dialed())
+	})
 }

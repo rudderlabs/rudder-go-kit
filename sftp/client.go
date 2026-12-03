@@ -2,9 +2,11 @@
 package sftp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -20,6 +22,8 @@ type SSHConfig struct {
 	PrivateKey  string
 	Password    string // Password for password-based authentication
 	DialTimeout time.Duration
+	// Dialer opens the TCP connection to the SSH host. When nil, a default dialer with DialTimeout is used.
+	Dialer *net.Dialer
 }
 
 // sshClientConfig constructs an SSH client configuration based on the provided SSHConfig.
@@ -72,11 +76,33 @@ func newSSHClient(config *SSHConfig) (*ssh.Client, error) {
 		return nil, fmt.Errorf("cannot configure SSH client: %w", err)
 	}
 
-	sshClient, err := ssh.Dial("tcp", fmt.Sprintf("%s:%d", config.HostName, config.Port), sshConfig)
+	sshClient, err := dialSSH(context.Background(), config.Dialer, fmt.Sprintf("%s:%d", config.HostName, config.Port), sshConfig)
 	if err != nil {
 		return nil, fmt.Errorf("cannot dial SSH host %q:%d: %w", config.HostName, config.Port, err)
 	}
 	return sshClient, nil
+}
+
+// dialSSH connects to the SSH host through d and performs the SSH handshake. When d is nil it uses ssh.Dial.
+func dialSSH(ctx context.Context, d *net.Dialer, addr string, config *ssh.ClientConfig) (*ssh.Client, error) {
+	if d == nil {
+		return ssh.Dial("tcp", addr, config)
+	}
+	if config.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, config.Timeout)
+		defer cancel()
+	}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return ssh.NewClient(c, chans, reqs), nil
 }
 
 type clientImpl struct {
