@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -929,6 +930,57 @@ func TestSSH(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "key-01", string(msg.Key))
 	require.Equal(t, "value-01", string(msg.Value))
+
+	// Check that the whole flow works through a custom dialer, which must only ever connect to the SSH host
+	t.Run("custom dialer", func(t *testing.T) {
+		dialer, dialed := recordingDialer(nil)
+		dc, err := New("tcp", []string{"kafka1:9092", "kafka2:9092", "kafka3:9092"}, Config{
+			Dialer: dialer,
+			SSHConfig: &SSHConfig{
+				User:       "linuxserver.io",
+				Host:       sshServerHost,
+				PrivateKey: string(privateKey),
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, dc.Ping(ctx))
+
+		topic := "TestSSH_custom_dialer"
+		require.Eventually(t, func() bool {
+			return tc.CreateTopic(ctx, topic, 1, 1) == nil
+		}, defaultTestTimeout, time.Second)
+
+		p, err := dc.NewProducer(ProducerConfig{
+			Logger:      newKafkaLogger(t, false),
+			ErrorLogger: newKafkaLogger(t, true),
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = p.Close(ctx)
+		})
+		pubCtx, pubCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer pubCancel()
+		require.Eventually(t, func() bool {
+			return p.Publish(pubCtx, Message{Key: []byte("key-02"), Value: []byte("value-02"), Topic: topic}) == nil
+		}, 30*time.Second, time.Second, "could not publish message")
+
+		rcvCtx, rcvCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer rcvCancel()
+		msg, err := dc.NewConsumer(topic, ConsumerConfig{}).Receive(rcvCtx)
+		require.NoError(t, err)
+		require.Equal(t, "key-02", string(msg.Key))
+		require.Equal(t, "value-02", string(msg.Value))
+
+		// the dialer sees the resolved IP of the SSH host, never a broker address
+		require.NotEmpty(t, dialed())
+		for _, addr := range dialed() {
+			_, port, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
+			require.Equal(t, strconv.Itoa(sshServer.Port), port)
+		}
+	})
 }
 
 func publishMessages(ctx context.Context, t *testing.T, p *Producer, noOfMessages int) {

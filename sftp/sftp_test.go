@@ -308,6 +308,37 @@ func TestSFTP(t *testing.T) {
 
 	err = sftpManger.Download(remoteFilePath, baseDir)
 	require.Error(t, err, "cannot open remote file: file does not exist")
+
+	t.Run("custom dialer", func(t *testing.T) {
+		var (
+			mu    sync.Mutex
+			dials []string
+		)
+		config := *sshConfig
+		config.HostName = "127.0.0.1" // a literal IP avoids a second dial from happy eyeballs on "localhost"
+		config.Dialer = &net.Dialer{
+			Control: func(_, address string, _ syscall.RawConn) error {
+				mu.Lock()
+				defer mu.Unlock()
+				dials = append(dials, address)
+				return nil
+			},
+		}
+		fm, err := NewFileManager(&config)
+		require.NoError(t, err)
+
+		downloadDir := t.TempDir()
+		require.NoError(t, fm.Upload(localFilePath, remoteFilePath))
+		require.NoError(t, fm.Download(remoteFilePath, downloadDir))
+		downloaded, err := os.ReadFile(filepath.Join(downloadDir, "test_file.json"))
+		require.NoError(t, err)
+		require.Equal(t, data, downloaded)
+		require.NoError(t, fm.Delete(remoteFilePath))
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Equal(t, []string{net.JoinHostPort("127.0.0.1", portStr)}, dials)
+	})
 }
 
 func TestNewFileManagerDialer(t *testing.T) {
