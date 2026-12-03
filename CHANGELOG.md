@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.87.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.86.2...v0.87.0) (2026-12-03)
+
+
+### Features
+
+* allow a custom dialer for kafka and sftp connections ([#1311](https://github.com/rudderlabs/rudder-go-kit/issues/1311)) ([a05efd9](https://github.com/rudderlabs/rudder-go-kit/commit/a05efd99ae956f8160397dafa22aea1386c88b21))
+
 ## [0.86.2](https://github.com/rudderlabs/rudder-go-kit/compare/v0.86.1...v0.86.2) (2026-12-02)
 
 
