@@ -3,6 +3,7 @@ package filemanager
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/pem"
 	"encoding/xml"
 	"errors"
@@ -26,8 +27,10 @@ import (
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	osscredentials "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
+	osstransport "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/transport"
 	aliyuncredentials "github.com/aliyun/credentials-go/credentials"
 	"github.com/google/uuid"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 
 	kitconfig "github.com/rudderlabs/rudder-go-kit/config"
@@ -1594,4 +1597,143 @@ func requiredOSSEnv(t *testing.T, name string) string {
 		t.Skip("Alibaba OSS live test requires " + name)
 	}
 	return value
+}
+
+// defaultOSSHTTPClient returns the HTTP client the OSS SDK resolves when none is configured.
+func defaultOSSHTTPClient(t *testing.T) *http.Client {
+	t.Helper()
+	var client oss.HTTPClient
+	oss.NewClient(oss.LoadDefaultConfig().WithRegion("cn-hangzhou"), func(o *oss.Options) { client = o.HttpClient })
+	httpClient, ok := client.(*http.Client)
+	require.True(t, ok, "unexpected OSS default client %T", client)
+	return httpClient
+}
+
+func TestOSSHTTPClientWithDialer(t *testing.T) {
+	sdkDefault := defaultOSSHTTPClient(t)
+	defaultSettings := transportSettings{
+		TLSSet:              true,
+		TLSMinVersion:       tls.VersionTLS12,
+		MaxConnsPerHost:     100,
+		MaxIdleConnsPerHost: 10,
+		IdleConnTimeout:     50 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
+		// The default transport enables neither a proxy nor HTTP/2.
+		ExpectContinueTimeout: time.Second,
+	}
+	require.Equal(t, defaultSettings, settingsOf(t, sdkDefault.Transport))
+
+	t.Run("nil dialer returns the SDK client", func(t *testing.T) {
+		require.Same(t, sdkDefault, ossHTTPClientWithDialer(sdkDefault, nil))
+	})
+
+	t.Run("dialer keeps every setting of the SDK client except the dial function", func(t *testing.T) {
+		rec := &controlRecorder{}
+		got, ok := ossHTTPClientWithDialer(sdkDefault, rec.dialer(nil)).(*http.Client)
+		require.True(t, ok)
+		require.NotSame(t, sdkDefault, got)
+		require.NotSame(t, sdkDefault.Transport, got.Transport)
+		require.Equal(t, defaultSettings, settingsOf(t, got.Transport))
+		require.Equal(t, sdkDefault.Timeout, got.Timeout)
+
+		// redirects stay disabled
+		redirect := got.CheckRedirect
+		require.NotNil(t, redirect)
+		require.ErrorIs(t, redirect(nil, nil), http.ErrUseLastResponse)
+
+		requireDialsThrough(t, got.Transport.(*http.Transport).DialContext, rec)
+	})
+
+	t.Run("an unexpected client fails requests", func(t *testing.T) {
+		client := ossHTTPClientWithDialer(ossHTTPClientStub(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("stub client")
+		}), &net.Dialer{})
+		resp, err := client.Do(httptest.NewRequest(http.MethodGet, "http://example.invalid/", nil))
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		require.ErrorContains(t, err, "cannot set a dialer")
+	})
+}
+
+func TestOSSDialContextDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+	}()
+
+	dial := ossDialContext(&net.Dialer{})
+	t.Run("a read on a silent connection times out after the request's read/write timeout", func(t *testing.T) {
+		timeout := 50 * time.Millisecond
+		ctx := context.WithValue(context.Background(), "OpReadWriteTimeout", &timeout) // nolint:staticcheck // the OSS SDK reads this string key
+		conn, err := dial(ctx, "tcp", ln.Addr().String())
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		_, err = conn.Read(make([]byte, 1))
+		var netErr net.Error
+		require.ErrorAs(t, err, &netErr)
+		require.True(t, netErr.Timeout())
+	})
+
+	t.Run("the connection carries a deadline when the request sets none", func(t *testing.T) {
+		conn, err := dial(context.Background(), "tcp", ln.Addr().String())
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		require.Equal(t, osstransport.DefaultReadWriteTimeout, conn.(*ossDeadlineConn).timeout)
+	})
+}
+
+func TestOSSManagerDialer(t *testing.T) {
+	newManager := func(t *testing.T, fake *ossFakeServer, d *net.Dialer) *OSSManager {
+		t.Helper()
+		manager, err := newOSSManager(kitconfig.New(), testOSSConfig(fake), logger.NOP, func() time.Duration { return 10 * time.Second },
+			ossManagerOptions{allowInsecureEndpoint: true, dialer: d})
+		require.NoError(t, err)
+		return manager
+	}
+
+	t.Run("a refusing dialer fails operations", func(t *testing.T) {
+		fake := newOSSFakeServer(t)
+		rec := &controlRecorder{}
+		refused := errors.New("dial refused by test")
+		manager := newManager(t, fake, rec.dialer(refused))
+
+		_, err := manager.UploadReader(context.Background(), "refused.txt", strings.NewReader("payload"))
+		require.ErrorContains(t, err, refused.Error())
+		require.Equal(t, []string{fake.server.Listener.Addr().String()}, lo.Uniq(rec.dialed()))
+		require.Empty(t, fake.objects)
+	})
+
+	t.Run("an allowing dialer carries every operation", func(t *testing.T) {
+		fake := newOSSFakeServer(t)
+		rec := &controlRecorder{}
+		manager := newManager(t, fake, rec.dialer(nil))
+
+		uploaded, err := manager.UploadReader(context.Background(), "allowed.txt", strings.NewReader("payload"))
+		require.NoError(t, err)
+		require.Equal(t, []byte("payload"), fake.objects[uploaded.ObjectName])
+
+		files, err := manager.ListFilesWithPrefix(context.Background(), "", "allowed", 10).Next()
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+
+		require.NotEmpty(t, rec.dialed())
+		require.Equal(t, []string{fake.server.Listener.Addr().String()}, lo.Uniq(rec.dialed()))
+	})
+
+	t.Run("without a dialer the manager keeps the SDK client", func(t *testing.T) {
+		fake := newOSSFakeServer(t)
+		manager := newManager(t, fake, nil)
+		require.Nil(t, manager.dialer)
+		_, err := manager.UploadReader(context.Background(), "plain.txt", strings.NewReader("payload"))
+		require.NoError(t, err)
+	})
 }

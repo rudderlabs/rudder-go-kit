@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"os/signal"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -493,6 +496,133 @@ func TestFileManager(t *testing.T) {
 
 	}
 }
+
+func TestFileManagerDialer(t *testing.T) {
+	minioConfig := func(endpoint string) map[string]any {
+		return map[string]any{
+			"bucketName":      bucket,
+			"accessKeyID":     accessKeyId,
+			"secretAccessKey": secretAccessKey,
+			"prefix":          "some-prefix",
+			"endPoint":        endpoint,
+		}
+	}
+	digitalOceanConfig := func(endpoint string) map[string]any {
+		return map[string]any{
+			"bucketName":       bucket,
+			"accessKeyID":      accessKeyId,
+			"accessKey":        secretAccessKey,
+			"prefix":           "some-prefix",
+			"endPoint":         "http://" + endpoint,
+			"s3ForcePathStyle": true,
+			"disableSSL":       true,
+			"region":           region,
+		}
+	}
+	tests := []struct {
+		provider string
+		config   func(endpoint string) map[string]any
+	}{
+		{provider: "MINIO", config: minioConfig},
+		{provider: "DIGITAL_OCEAN_SPACES", config: digitalOceanConfig},
+	}
+	for _, tt := range tests {
+		t.Run(tt.provider, func(t *testing.T) {
+			endpoint, _ := startMinioContainer(t)
+			_, port, err := net.SplitHostPort(endpoint)
+			require.NoError(t, err)
+
+			newManager := func(t *testing.T, d *net.Dialer) filemanager.FileManager {
+				t.Helper()
+				fm, err := filemanager.New(&filemanager.Settings{
+					Provider: tt.provider, Config: tt.config(endpoint), Logger: logger.NOP, Dialer: d,
+				})
+				require.NoError(t, err)
+				fm.SetTimeout(20 * time.Second)
+				return fm
+			}
+			requireOnlyEndpointDialed := func(t *testing.T, rec *recordingDialer) {
+				t.Helper()
+				addrs := rec.dialed()
+				require.NotEmpty(t, addrs)
+				for _, addr := range addrs {
+					_, p, err := net.SplitHostPort(addr)
+					require.NoError(t, err)
+					require.Equal(t, port, p)
+				}
+			}
+
+			t.Run("a refusing dialer fails the operation", func(t *testing.T) {
+				refused := errors.New("dial refused by test")
+				rec := &recordingDialer{err: refused}
+				fm := newManager(t, rec.dialer())
+
+				_, err := fm.UploadReader(context.Background(), "some-prefix/refused.txt", strings.NewReader("payload"))
+				require.ErrorContains(t, err, refused.Error())
+				requireOnlyEndpointDialed(t, rec)
+
+				listRec := &recordingDialer{err: refused}
+				_, err = newManager(t, listRec.dialer()).ListFilesWithPrefix(context.Background(), "", "some-prefix/", 10).Next()
+				require.ErrorContains(t, err, refused.Error())
+				requireOnlyEndpointDialed(t, listRec)
+			})
+
+			t.Run("an allowing dialer carries the operations", func(t *testing.T) {
+				rec := &recordingDialer{}
+				fm := newManager(t, rec.dialer())
+
+				_, err := fm.UploadReader(context.Background(), "some-prefix/allowed.txt", strings.NewReader("payload"))
+				require.NoError(t, err)
+				files, err := fm.ListFilesWithPrefix(context.Background(), "", "some-prefix/allowed", 10).Next()
+				require.NoError(t, err)
+				require.Len(t, files, 1)
+				var buf bytes.Buffer
+				require.NoError(t, fm.Download(context.Background(), &writerAt{&buf}, "some-prefix/allowed.txt"))
+				require.Equal(t, "payload", buf.String())
+				requireOnlyEndpointDialed(t, rec)
+			})
+
+			t.Run("listing on a fresh manager dials through the dialer", func(t *testing.T) {
+				rec := &recordingDialer{}
+				_, err := newManager(t, rec.dialer()).ListFilesWithPrefix(context.Background(), "", "some-prefix/", 10).Next()
+				require.NoError(t, err)
+				requireOnlyEndpointDialed(t, rec)
+			})
+
+			t.Run("without a dialer operations work", func(t *testing.T) {
+				fm := newManager(t, nil)
+				_, err := fm.UploadReader(context.Background(), "some-prefix/plain.txt", strings.NewReader("payload"))
+				require.NoError(t, err)
+			})
+		})
+	}
+}
+
+// recordingDialer builds a dialer whose Control records the dialed addresses and returns err.
+type recordingDialer struct {
+	err   error
+	mu    sync.Mutex
+	addrs []string
+}
+
+func (r *recordingDialer) dialer() *net.Dialer {
+	return &net.Dialer{Control: func(_, address string, _ syscall.RawConn) error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.addrs = append(r.addrs, address)
+		return r.err
+	}}
+}
+
+func (r *recordingDialer) dialed() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.addrs...)
+}
+
+type writerAt struct{ buf *bytes.Buffer }
+
+func (w *writerAt) WriteAt(p []byte, _ int64) (int, error) { return w.buf.Write(p) }
 
 func TestGCSManager_unsupported_credentials(t *testing.T) {
 	var conf map[string]any

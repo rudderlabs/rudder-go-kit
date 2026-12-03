@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,6 +43,7 @@ type DigitalOceanConfig struct {
 type digitalOceanManager struct {
 	*baseManager
 	config *DigitalOceanConfig
+	dialer *net.Dialer
 
 	sessionConfig *awsutil.SessionConfig
 	client        *s3.Client
@@ -49,7 +51,7 @@ type digitalOceanManager struct {
 }
 
 func NewDigitalOceanManager(
-	config map[string]any, log logger.Logger, defaultTimeout func() time.Duration,
+	config map[string]any, log logger.Logger, defaultTimeout func() time.Duration, opts ...ManagerOption,
 ) (*digitalOceanManager, error) {
 	var doConfig DigitalOceanConfig
 	if err := mapstructure.Decode(config, &doConfig); err != nil {
@@ -74,6 +76,7 @@ func NewDigitalOceanManager(
 			defaultTimeout: defaultTimeout,
 		},
 		config:        &doConfig,
+		dialer:        applyManagerOptions(opts).dialer,
 		sessionConfig: sessionConfig,
 	}, nil
 }
@@ -98,21 +101,56 @@ func (m *digitalOceanManager) getClient(ctx context.Context) (*s3.Client, error)
 		return nil, fmt.Errorf("failed to create DigitalOcean AWS config: %w", err)
 	}
 
+	httpClient, err := digitalOceanHTTPClient(cnf.HTTPClient, m.timeout, m.dialer)
+	if err != nil {
+		return nil, err
+	}
+
 	client := s3.NewFromConfig(cnf, func(o *s3.Options) {
 		if m.config.EndPoint != "" {
 			o.BaseEndpoint = aws.String(m.config.EndPoint)
 		}
 		o.UsePathStyle = aws.ToBool(m.config.ForcePathStyle)
 		o.EndpointOptions.DisableHTTPS = aws.ToBool(m.config.DisableSSL)
-		if m.timeout != 0 {
-			o.HTTPClient = &http.Client{
-				Timeout: m.timeout,
-			}
-		}
+		o.HTTPClient = httpClient
 	})
 
 	m.client = client
 	return m.client, nil
+}
+
+// digitalOceanHTTPClient returns the HTTP client for the S3 client: a client with only the given timeout
+// (so Go's default transport) when timeout is set, otherwise base. With a dialer it is a copy of that
+// client whose transport is a clone of the one it would use, with only DialContext replaced.
+func digitalOceanHTTPClient(base aws.HTTPClient, timeout time.Duration, d *net.Dialer) (aws.HTTPClient, error) {
+	client := base
+	if timeout != 0 {
+		client = &http.Client{
+			Timeout: timeout,
+		}
+	}
+	if d == nil {
+		return client, nil
+	}
+	httpClient, ok := client.(*http.Client)
+	if !ok {
+		return nil, fmt.Errorf("cannot set a dialer on DigitalOcean HTTP client %T", client)
+	}
+	var tr *http.Transport
+	switch t := httpClient.Transport.(type) {
+	case nil:
+		tr, ok = http.DefaultTransport.(*http.Transport)
+	case *http.Transport:
+		tr, ok = t, true
+	}
+	if !ok || tr == nil {
+		return nil, fmt.Errorf("cannot set a dialer on DigitalOcean HTTP transport %T", httpClient.Transport)
+	}
+	tr = tr.Clone()
+	tr.DialContext = dialerWithDefaults(d, sdkDialerDefault, sdkDialerDefault).DialContext
+	withDialer := *httpClient
+	withDialer.Transport = tr
+	return &withDialer, nil
 }
 
 func (m *digitalOceanManager) ListFilesWithPrefix(ctx context.Context, startAfter, prefix string, maxItems int64) ListSession {
