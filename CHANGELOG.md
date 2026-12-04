@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.88.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.87.0...v0.88.0) (2026-12-04)
+
+
+### Features
+
+* allow a custom dialer for minio, digitalocean and oss file managers ([#1314](https://github.com/rudderlabs/rudder-go-kit/issues/1314)) ([384a587](https://github.com/rudderlabs/rudder-go-kit/commit/384a587267638aa9f6550584b6b696692ff5bea7))
+
+
+### Miscellaneous
+
+* **deps:** bump the all group across 1 directory with 6 updates ([#1312](https://github.com/rudderlabs/rudder-go-kit/issues/1312)) ([db0891b](https://github.com/rudderlabs/rudder-go-kit/commit/db0891b9ec601efcc3f992d053c9aabf8f2a8400))
+* **deps:** bump the frequent group across 1 directory with 2 updates ([#1308](https://github.com/rudderlabs/rudder-go-kit/issues/1308)) ([73d4385](https://github.com/rudderlabs/rudder-go-kit/commit/73d43854c6d3c81d373fea353fdb884659fd9b29))
+
 ## [0.87.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.86.2...v0.87.0) (2026-12-03)
 
 
