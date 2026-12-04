@@ -1729,6 +1729,27 @@ func TestOSSManagerDialer(t *testing.T) {
 		require.Equal(t, []string{fake.server.Listener.Addr().String()}, lo.Uniq(rec.dialed()))
 	})
 
+	t.Run("New hands Settings.Dialer to the ALIBABA_OSS manager", func(t *testing.T) {
+		config := productionOSSConfig()
+		config["endPoint"] = "https://oss-cn-hangzhou.aliyuncs.com"
+		// The endpoint name is resolved through the dialer's resolver, so a resolver that refuses
+		// makes the dialer, not the network, the one that fails the request.
+		refused := errors.New("resolver refused by test")
+		d := &net.Dialer{Resolver: &net.Resolver{
+			PreferGo: true,
+			Dial: func(context.Context, string, string) (net.Conn, error) {
+				return nil, refused
+			},
+		}}
+
+		manager, err := New(&Settings{Provider: "ALIBABA_OSS", Config: config, Logger: logger.NOP, Conf: kitconfig.New(), Dialer: d})
+		require.NoError(t, err)
+		require.Same(t, d, manager.(*OSSManager).dialer)
+
+		_, err = manager.UploadReader(context.Background(), "refused.txt", strings.NewReader("payload"))
+		require.ErrorContains(t, err, refused.Error())
+	})
+
 	t.Run("without a dialer the manager keeps the SDK client", func(t *testing.T) {
 		fake := newOSSFakeServer(t)
 		manager := newManager(t, fake, nil)
