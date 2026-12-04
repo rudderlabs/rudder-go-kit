@@ -117,7 +117,8 @@ type Settings struct {
 	// ALIBABA_OSS providers. A zero Timeout or KeepAlive is replaced by the provider SDK's default
 	// (30s and 30s for MINIO and DIGITAL_OCEAN_SPACES, 5s and 30s for ALIBABA_OSS); other settings are used as given.
 	// Other providers ignore it: their endpoint setting is meant for emulators in tests. When nil, the SDK
-	// default transport is used.
+	// default transport is used. With a proxy from the environment (HTTP_PROXY, HTTPS_PROXY), MINIO and
+	// DIGITAL_OCEAN_SPACES dial the proxy with it, so the dialer sees the proxy's address, not the endpoint's.
 	Dialer *net.Dialer
 }
 
