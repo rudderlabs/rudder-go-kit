@@ -116,7 +116,8 @@ type Settings struct {
 	// Dialer opens the TCP connections to the storage endpoint of the MINIO, DIGITAL_OCEAN_SPACES and
 	// ALIBABA_OSS providers. A zero Timeout or KeepAlive is replaced by the provider SDK's default
 	// (30s and 30s for MINIO and DIGITAL_OCEAN_SPACES, 5s and 30s for ALIBABA_OSS); other settings are used as given.
-	// Other providers ignore it. When nil, the SDK default transport is used.
+	// Other providers ignore it: their endpoint setting is meant for emulators in tests. When nil, the SDK
+	// default transport is used.
 	Dialer *net.Dialer
 }
 
