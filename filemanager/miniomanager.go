@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -28,8 +30,9 @@ type MinioConfig struct {
 }
 
 // NewMinioManager creates a new file manager for minio
-func NewMinioManager(config map[string]any, log logger.Logger, defaultTimeout func() time.Duration) (*MinioManager, error) {
+func NewMinioManager(config map[string]any, log logger.Logger, defaultTimeout func() time.Duration, opts ...ManagerOption) (*MinioManager, error) {
 	return &MinioManager{
+		dialer: applyManagerOptions(opts).dialer,
 		baseManager: &baseManager{
 			logger:         log,
 			defaultTimeout: defaultTimeout,
@@ -189,12 +192,26 @@ func (m *MinioManager) objectUrl(objectName string) string {
 	return protocol + "://" + m.config.EndPoint + "/" + m.config.Bucket + "/" + objectName
 }
 
+// options returns the options for a minio client or core connecting to the configured endpoint.
+func (m *MinioManager) options() (*minio.Options, error) {
+	transport, err := minioTransport(m.config.UseSSL, m.dialer)
+	if err != nil {
+		return nil, err
+	}
+	return &minio.Options{
+		Creds:     credentials.NewStaticV4(m.config.AccessKeyID, m.config.SecretAccessKey, ""),
+		Secure:    m.config.UseSSL,
+		Transport: transport,
+	}, nil
+}
+
 func (m *MinioManager) getClient() (*minio.Client, error) {
 	m.clientOnce.Do(func() {
-		m.client, m.clientErr = minio.New(m.config.EndPoint, &minio.Options{
-			Creds:  credentials.NewStaticV4(m.config.AccessKeyID, m.config.SecretAccessKey, ""),
-			Secure: m.config.UseSSL,
-		})
+		var opts *minio.Options
+		opts, m.clientErr = m.options()
+		if m.clientErr == nil {
+			m.client, m.clientErr = minio.New(m.config.EndPoint, opts)
+		}
 		if m.clientErr != nil {
 			m.client = &minio.Client{}
 		}
@@ -203,9 +220,24 @@ func (m *MinioManager) getClient() (*minio.Client, error) {
 	return m.client, m.clientErr
 }
 
+// minioTransport returns minio-go's default transport for secure with its connections opened by d.
+// It returns nil when d is nil, which leaves the choice of transport to minio-go.
+func minioTransport(secure bool, d *net.Dialer) (http.RoundTripper, error) {
+	if d == nil {
+		return nil, nil // nolint:nilnil // nil leaves the transport to minio-go
+	}
+	tr, err := minio.DefaultTransport(secure)
+	if err != nil {
+		return nil, fmt.Errorf("creating minio transport: %w", err)
+	}
+	tr.DialContext = dialerWithDefaults(d, sdkDialerDefault, sdkDialerDefault).DialContext
+	return tr, nil
+}
+
 type MinioManager struct {
 	*baseManager
 	config *MinioConfig
+	dialer *net.Dialer
 
 	client     *minio.Client
 	clientErr  error
@@ -279,10 +311,11 @@ func (l *minioListSession) Next() ([]*FileInfo, error) {
 	fileObjects := make([]*FileInfo, 0)
 
 	// Created minio core
-	core, err := minio.NewCore(manager.config.EndPoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(manager.config.AccessKeyID, manager.config.SecretAccessKey, ""),
-		Secure: manager.config.UseSSL,
-	})
+	opts, err := manager.options()
+	if err != nil {
+		return nil, err
+	}
+	core, err := minio.NewCore(manager.config.EndPoint, opts)
 	if err != nil {
 		return nil, err
 	}

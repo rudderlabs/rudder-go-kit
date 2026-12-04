@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	osscredentials "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
+	osstransport "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/transport"
 	aliyuncredentials "github.com/aliyun/credentials-go/credentials"
 	"github.com/mitchellh/mapstructure"
 	"github.com/samber/lo"
@@ -102,6 +104,7 @@ type ossManagerOptions struct {
 	credentialsProvider osscredentials.CredentialsProvider
 	// allowInsecureEndpoint is for package tests only; customer config must never force plaintext OSS traffic.
 	allowInsecureEndpoint bool
+	dialer                *net.Dialer
 }
 
 // OSSManager manages files in Alibaba Cloud Object Storage Service.
@@ -113,6 +116,7 @@ type OSSManager struct {
 	config *OSSConfig
 
 	credentialsProvider osscredentials.CredentialsProvider
+	dialer              *net.Dialer
 	client              *oss.Client
 	clientOnce          sync.Once
 }
@@ -122,9 +126,9 @@ var _ FileManager = (*OSSManager)(nil)
 // NewOSSManager creates an Alibaba Cloud OSS file manager.
 func NewOSSManager(
 	kitconf *kitconfig.Config, config map[string]any,
-	log logger.Logger, defaultTimeout func() time.Duration,
+	log logger.Logger, defaultTimeout func() time.Duration, opts ...ManagerOption,
 ) (*OSSManager, error) {
-	return newOSSManager(kitconf, config, log, defaultTimeout, ossManagerOptions{})
+	return newOSSManager(kitconf, config, log, defaultTimeout, ossManagerOptions{dialer: applyManagerOptions(opts).dialer})
 }
 
 func newOSSManager(
@@ -221,6 +225,7 @@ func newOSSManager(
 		baseManager:         &baseManager{logger: log, defaultTimeout: defaultTimeout},
 		config:              &ossConfig,
 		credentialsProvider: provider,
+		dialer:              options.dialer,
 	}, nil
 }
 
@@ -303,10 +308,88 @@ func (m *OSSManager) getClient() *oss.Client {
 			config.WithDisableSSL(true)
 		}
 		m.client = oss.NewClient(config, func(options *oss.Options) {
-			options.HttpClient = &ossRequestBodyClient{client: options.HttpClient}
+			options.HttpClient = &ossRequestBodyClient{client: ossHTTPClientWithDialer(options.HttpClient, m.dialer)}
 		})
 	})
 	return m.client
+}
+
+// ossHTTPClientWithDialer returns a copy of the SDK's default HTTP client whose transport is a clone of the
+// default one with only DialContext replaced, so connections are opened by d. Connections keep the
+// SDK's read/write deadline. It returns client unchanged when d is nil. When client is not the SDK's
+// default shape, every request fails rather than bypassing d.
+func ossHTTPClientWithDialer(client oss.HTTPClient, d *net.Dialer) oss.HTTPClient {
+	if d == nil {
+		return client
+	}
+	httpClient, ok := client.(*http.Client)
+	if !ok {
+		return ossUnsupportedDialerClient{fmt.Errorf("cannot set a dialer on Alibaba OSS HTTP client %T", client)}
+	}
+	tr, ok := httpClient.Transport.(*http.Transport)
+	if !ok {
+		return ossUnsupportedDialerClient{fmt.Errorf("cannot set a dialer on Alibaba OSS HTTP transport %T", httpClient.Transport)}
+	}
+	tr = tr.Clone()
+	tr.DialContext = ossDialContext(d)
+	withDialer := *httpClient
+	withDialer.Transport = tr
+	return &withDialer
+}
+
+type ossUnsupportedDialerClient struct{ err error }
+
+func (c ossUnsupportedDialerClient) Do(*http.Request) (*http.Response, error) { return nil, c.err }
+
+// ossDialContext dials with d and gives the connection the read/write deadline that the SDK's own dialer
+// applies: it is renewed on every successful read or write, and a request can override its length through
+// the "OpReadWriteTimeout" context value that the SDK's oss.OpReadWriteTimeout option sets.
+func ossDialContext(d *net.Dialer) func(ctx context.Context, network, address string) (net.Conn, error) {
+	dialer := dialerWithDefaults(d, osstransport.DefaultConnectTimeout, osstransport.DefaultKeepAliveTimeout)
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, address)
+		if err != nil {
+			return conn, err
+		}
+		timeout := osstransport.DefaultReadWriteTimeout
+		if override, ok := ctx.Value("OpReadWriteTimeout").(*time.Duration); ok {
+			timeout = *override
+		}
+		wrapped := &ossDeadlineConn{Conn: conn, timeout: timeout}
+		if err := wrapped.nudgeDeadline(); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return wrapped, nil
+	}
+}
+
+type ossDeadlineConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (c *ossDeadlineConn) nudgeDeadline() error {
+	if c.timeout > 0 {
+		return c.SetDeadline(time.Now().Add(c.timeout))
+	}
+	return nil
+}
+
+func (c *ossDeadlineConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err == nil && n > 0 {
+		err = c.nudgeDeadline()
+	}
+	return n, err
+}
+
+func (c *ossDeadlineConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if err == nil && n > 0 {
+		err = c.nudgeDeadline()
+	}
+	return n, err
 }
 
 // The OSS SDK retries seekable request bodies after an early HTTP error. net/http can

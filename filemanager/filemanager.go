@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"time"
 
@@ -112,6 +113,49 @@ type Settings struct {
 	Config   map[string]any
 	Logger   logger.Logger
 	Conf     *config.Config
+	// Dialer opens the TCP connections to the storage endpoint of the MINIO, DIGITAL_OCEAN_SPACES and
+	// ALIBABA_OSS providers. A zero Timeout or KeepAlive is replaced by the provider SDK's default
+	// (30s and 30s for MINIO and DIGITAL_OCEAN_SPACES, 5s and 30s for ALIBABA_OSS); other settings are used as given.
+	// Other providers ignore it: their endpoint setting is meant for emulators in tests. When nil, the SDK
+	// default transport is used. With a proxy from the environment (HTTP_PROXY, HTTPS_PROXY), MINIO and
+	// DIGITAL_OCEAN_SPACES dial the proxy with it, so the dialer sees the proxy's address, not the endpoint's.
+	Dialer *net.Dialer
+}
+
+// ManagerOption configures a file manager built by NewMinioManager, NewDigitalOceanManager or NewOSSManager.
+type ManagerOption func(*managerOptions)
+
+type managerOptions struct {
+	dialer *net.Dialer
+}
+
+// WithDialer makes the manager open its TCP connections to the storage endpoint with d.
+// The manager's HTTP transport is otherwise the one it uses without a dialer. A nil d changes nothing.
+func WithDialer(d *net.Dialer) ManagerOption {
+	return func(o *managerOptions) { o.dialer = d }
+}
+
+// dialerWithDefaults returns a copy of d where a zero Timeout or KeepAlive is replaced by the given defaults.
+func dialerWithDefaults(d *net.Dialer, timeout, keepAlive time.Duration) *net.Dialer {
+	c := *d
+	if c.Timeout == 0 {
+		c.Timeout = timeout
+	}
+	if c.KeepAlive == 0 {
+		c.KeepAlive = keepAlive
+	}
+	return &c
+}
+
+// sdkDialerDefault is the dial timeout and keep-alive of the minio-go and aws-sdk-go-v2 default transports.
+const sdkDialerDefault = 30 * time.Second
+
+func applyManagerOptions(opts []ManagerOption) managerOptions {
+	var o managerOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
 }
 
 // New returns file manager backed by configured provider
@@ -129,7 +173,7 @@ func New(settings *Settings) (FileManager, error) {
 	case "S3_DATALAKE", "S3":
 		return NewS3Manager(conf, settings.Config, log, getDefaultTimeout(conf, settings.Provider))
 	case "ALIBABA_OSS":
-		return NewOSSManager(conf, settings.Config, log, getDefaultTimeout(conf, settings.Provider))
+		return NewOSSManager(conf, settings.Config, log, getDefaultTimeout(conf, settings.Provider), WithDialer(settings.Dialer))
 	case "GCS":
 		return NewGCSManager(settings.Config, log, getDefaultTimeout(conf, settings.Provider))
 	case "AZURE_BLOB":
@@ -137,9 +181,9 @@ func New(settings *Settings) (FileManager, error) {
 	case "ONELAKE":
 		return NewOneLakeManager(settings.Config, log, getDefaultTimeout(conf, settings.Provider))
 	case "MINIO":
-		return NewMinioManager(settings.Config, log, getDefaultTimeout(conf, settings.Provider))
+		return NewMinioManager(settings.Config, log, getDefaultTimeout(conf, settings.Provider), WithDialer(settings.Dialer))
 	case "DIGITAL_OCEAN_SPACES":
-		return NewDigitalOceanManager(settings.Config, log, getDefaultTimeout(conf, settings.Provider))
+		return NewDigitalOceanManager(settings.Config, log, getDefaultTimeout(conf, settings.Provider), WithDialer(settings.Dialer))
 	}
 	return nil, fmt.Errorf("%w: %s", ErrInvalidServiceProvider, settings.Provider)
 }
