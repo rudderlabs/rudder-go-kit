@@ -388,6 +388,59 @@ func TestDigitalOceanHTTPClient(t *testing.T) {
 	})
 }
 
+// dialTimeoutOf dials a local listener through dial, with a caller dialer that sets no Timeout, and returns
+// the connect timeout the connection attempt ran with, as seen by the dialer's ControlContext.
+func dialTimeoutOf(t *testing.T, dial func(d *net.Dialer) func(ctx context.Context, network, address string) (net.Conn, error)) time.Duration {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var remaining time.Duration
+	caller := &net.Dialer{ControlContext: func(ctx context.Context, _, _ string, _ syscall.RawConn) error {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok, "the dial has no timeout")
+		remaining = time.Until(deadline)
+		return nil
+	}}
+	conn, err := dial(caller)(context.Background(), "tcp", ln.Addr().String())
+	require.NoError(t, err)
+	_ = conn.Close()
+	return remaining
+}
+
+func TestProviderDialerConnectTimeout(t *testing.T) {
+	// the dial itself takes far less than half the timeout
+	requireTimeout := func(t *testing.T, want, remaining time.Duration) {
+		t.Helper()
+		require.Greater(t, remaining, want/2)
+		require.LessOrEqual(t, remaining, want)
+	}
+
+	t.Run("minio", func(t *testing.T) {
+		remaining := dialTimeoutOf(t, func(d *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
+			tr, err := minioTransport(false, d)
+			require.NoError(t, err)
+			return tr.(*http.Transport).DialContext
+		})
+		requireTimeout(t, sdkDialerDefault, remaining)
+	})
+
+	t.Run("digitalocean", func(t *testing.T) {
+		remaining := dialTimeoutOf(t, func(d *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
+			client, err := digitalOceanHTTPClient(&http.Client{}, 0, d)
+			require.NoError(t, err)
+			return client.(*http.Client).Transport.(*http.Transport).DialContext
+		})
+		requireTimeout(t, sdkDialerDefault, remaining)
+	})
+
+	t.Run("oss", func(t *testing.T) {
+		remaining := dialTimeoutOf(t, ossDialContext)
+		requireTimeout(t, osstransport.DefaultConnectTimeout, remaining)
+	})
+}
+
 func TestProviderDialerDefaults(t *testing.T) {
 	for name, tt := range map[string]struct {
 		timeout   time.Duration
