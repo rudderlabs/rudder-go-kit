@@ -1683,6 +1683,42 @@ func TestOSSDialContextDeadline(t *testing.T) {
 		require.True(t, netErr.Timeout())
 	})
 
+	t.Run("reads that each arrive within the timeout keep the connection alive past it", func(t *testing.T) {
+		const (
+			timeout = 300 * time.Millisecond
+			pause   = 100 * time.Millisecond
+			pieces  = 6 // pieces*pause is twice the timeout
+		)
+		slow, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = slow.Close() })
+		go func() {
+			conn, err := slow.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			for range pieces {
+				time.Sleep(pause)
+				if _, err := conn.Write([]byte("x")); err != nil {
+					return
+				}
+			}
+		}()
+
+		readWriteTimeout := timeout
+		ctx := context.WithValue(context.Background(), "OpReadWriteTimeout", &readWriteTimeout) // nolint:staticcheck // the OSS SDK reads this string key
+		conn, err := dial(ctx, "tcp", slow.Addr().String())
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+
+		start := time.Now()
+		buf := make([]byte, pieces)
+		_, err = io.ReadFull(conn, buf)
+		require.NoError(t, err)
+		require.Greater(t, time.Since(start), timeout, "the read must outlast the timeout for the test to prove anything")
+	})
+
 	t.Run("the connection carries a deadline when the request sets none", func(t *testing.T) {
 		conn, err := dial(context.Background(), "tcp", ln.Addr().String())
 		require.NoError(t, err)
