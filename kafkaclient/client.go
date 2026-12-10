@@ -115,6 +115,7 @@ func NewConfluentCloud(addresses []string, key, secret string, conf Config) (*Cl
 	}
 	conf.TLS = &TLS{
 		WithSystemCertPool: true,
+		MinVersion:         minTLSVersion(conf.TLS),
 	}
 	return New("tcp", addresses, conf)
 }
@@ -130,8 +131,17 @@ func NewAzureEventHubs(addresses []string, connectionString string, conf Config)
 	}
 	conf.TLS = &TLS{
 		WithSystemCertPool: true,
+		MinVersion:         minTLSVersion(conf.TLS),
 	}
 	return New("tcp", addresses, conf)
+}
+
+// minTLSVersion returns the minimum TLS version the caller asked for, if any.
+func minTLSVersion(t *TLS) uint16 {
+	if t == nil {
+		return 0
+	}
+	return t.MinVersion
 }
 
 // Ping is used to check the connectivity only, then it discards the connection
