@@ -84,7 +84,7 @@ func GetReloadableDurationVar(defaultValueInTimescaleUnits int64, timeScale time
 func (c *Config) GetReloadableDurationVar(
 	defaultValueInTimescaleUnits int64, timeScale time.Duration, orderedKeys ...string,
 ) *Reloadable[time.Duration] {
-	ptr, exists := getOrCreatePointer(
+	ptr, _ := getOrCreatePointer(
 		c.hotReloadableVars, c.hotReloadableVarsDefaults, c.hotReloadableConfig,
 		&c.hotReloadableConfigLock, time.Duration(defaultValueInTimescaleUnits)*timeScale,
 		&configValue{
@@ -92,13 +92,11 @@ func (c *Config) GetReloadableDurationVar(
 			defaultValue: defaultValueInTimescaleUnits,
 			keys:         orderedKeys,
 		},
+		func(ptr *Reloadable[time.Duration]) {
+			c.storeDurationVar(defaultValueInTimescaleUnits, timeScale, ptr.store, orderedKeys...)
+		},
 		orderedKeys...,
 	)
-	if !exists {
-		c.storeDurationVar(defaultValueInTimescaleUnits, timeScale, func(v time.Duration) {
-			ptr.store(v)
-		}, orderedKeys...)
-	}
 	return ptr
 }
 

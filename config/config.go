@@ -188,9 +188,13 @@ func getMapKey[T configTypes](defaultValue T, orderedKeys ...string) (string, st
 	return mapKey, defaultValueStr
 }
 
+// getOrCreatePointer returns the reloadable variable registered for the given type and keys, creating it if needed.
+//
+// A newly created variable is populated by initialize before it becomes visible to other callers,
+// so that no one can observe it holding a zero value. initialize runs while holding lock and must not acquire it.
 func getOrCreatePointer[T configTypes](
 	reloadableVars map[string]any, reloadableVarsMisuses map[string]string, reloadableConfigVals map[string]*configValue, // this function MUST receive maps that are already initialized
-	lock *sync.RWMutex, defaultValue T, cv *configValue, orderedKeys ...string,
+	lock *sync.RWMutex, defaultValue T, cv *configValue, initialize func(*Reloadable[T]), orderedKeys ...string,
 ) (ptr *Reloadable[T], exists bool) {
 	key, dv := getMapKey(defaultValue, orderedKeys...)
 	lock.Lock()
@@ -210,6 +214,7 @@ func getOrCreatePointer[T configTypes](
 		return p.(*Reloadable[T]), true
 	}
 	p := &Reloadable[T]{}
+	initialize(p)
 	reloadableVars[key] = p
 	cv.value = p
 	reloadableConfigVals[key] = cv
