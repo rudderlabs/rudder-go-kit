@@ -61,20 +61,18 @@ func GetReloadableBoolVar(defaultValue bool, orderedKeys ...string) *Reloadable[
 // WARNING: keys are being looked up in requested order and the value of the first found key is returned,
 // e.g. asking for the same keys but in a different order can result in a different value to be returned
 func (c *Config) GetReloadableBoolVar(defaultValue bool, orderedKeys ...string) *Reloadable[bool] {
-	ptr, exists := getOrCreatePointer(
+	ptr := getOrCreatePointer(
 		c.hotReloadableVars, c.hotReloadableVarsDefaults, c.hotReloadableConfig,
 		&c.hotReloadableConfigLock, defaultValue,
 		&configValue{
 			defaultValue: defaultValue,
 			keys:         orderedKeys,
 		},
+		func(ptr *Reloadable[bool]) {
+			c.storeBoolVar(defaultValue, ptr.store, orderedKeys...)
+		},
 		orderedKeys...,
 	)
-	if !exists {
-		c.storeBoolVar(defaultValue, func(v bool) {
-			ptr.store(v)
-		}, orderedKeys...)
-	}
 	return ptr
 }
 

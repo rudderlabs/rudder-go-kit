@@ -67,20 +67,18 @@ func GetReloadableStringMapVar(
 func (c *Config) GetReloadableStringMapVar(
 	defaultValue map[string]any, orderedKeys ...string,
 ) *Reloadable[map[string]any] {
-	ptr, exists := getOrCreatePointer(
+	ptr := getOrCreatePointer(
 		c.hotReloadableVars, c.hotReloadableVarsDefaults, c.hotReloadableConfig,
 		&c.hotReloadableConfigLock, defaultValue,
 		&configValue{
 			defaultValue: defaultValue,
 			keys:         orderedKeys,
 		},
+		func(ptr *Reloadable[map[string]any]) {
+			c.storeStringMapVar(defaultValue, ptr.store, orderedKeys...)
+		},
 		orderedKeys...,
 	)
-	if !exists {
-		c.storeStringMapVar(defaultValue, func(v map[string]any) {
-			ptr.store(v)
-		}, orderedKeys...)
-	}
 	return ptr
 }
 

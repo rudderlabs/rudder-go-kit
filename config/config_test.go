@@ -428,29 +428,32 @@ func TestGetOrCreatePointer(t *testing.T) {
 		dvs = make(map[string]string)
 		cvs = make(map[string]*configValue)
 		rwm sync.RWMutex
+
+		initialized int
+		initialize  = func(*Reloadable[int]) { initialized++ }
 	)
-	p1, exists := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, "foo", "bar")
+	p1 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, initialize, "foo", "bar")
 	require.NotNil(t, p1)
-	require.False(t, exists)
+	require.Equal(t, 1, initialized)
 
-	p2, exists := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, "foo", "bar")
+	p2 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, initialize, "foo", "bar")
 	require.True(t, p1 == p2)
-	require.True(t, exists)
+	require.Equal(t, 1, initialized, "an existing variable is not initialized again")
 
-	p3, exists := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, "bar", "foo")
+	p3 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, initialize, "bar", "foo")
 	require.True(t, p1 != p3)
-	require.False(t, exists)
+	require.Equal(t, 2, initialized)
 
-	p4, exists := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, "bar", "foo", "qux")
+	p4 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, initialize, "bar", "foo", "qux")
 	require.True(t, p1 != p4)
-	require.False(t, exists)
+	require.Equal(t, 3, initialized)
 
 	require.PanicsWithError(
 		t,
 		"detected misuse of config variable registered with different default values for \"int:bar,foo,qux\": "+
 			"123 - 456",
 		func() {
-			getOrCreatePointer(m, dvs, cvs, &rwm, 456, &configValue{}, "bar", "foo", "qux")
+			getOrCreatePointer(m, dvs, cvs, &rwm, 456, &configValue{}, initialize, "bar", "foo", "qux")
 		},
 	)
 }
@@ -1361,4 +1364,119 @@ func BenchmarkConfigKeyToEnv(b *testing.B) {
 		_ = ConfigKeyToEnv(envPrefix, configKey)
 	}
 	b.ReportAllocs()
+}
+
+// TestReloadableConcurrentFirstRequest verifies that goroutines requesting the same
+// not-yet-registered reloadable variable all observe its final value, never a zero value.
+func TestReloadableConcurrentFirstRequest(t *testing.T) {
+	const (
+		goroutines = 16
+		iterations = 200
+	)
+
+	// run requests the variable from many goroutines at once and returns the loaded values
+	run := func(request func(c *Config) any, set func(c *Config)) []any {
+		var results []any
+		for range iterations {
+			c := New()
+			if set != nil {
+				set(c)
+			}
+			var (
+				start = make(chan struct{})
+				wg    sync.WaitGroup
+				vals  = make([]any, goroutines)
+			)
+			for g := range goroutines {
+				wg.Go(func() {
+					<-start
+					vals[g] = request(c)
+				})
+			}
+			close(start)
+			wg.Wait()
+			results = append(results, vals...)
+		}
+		return results
+	}
+
+	tests := []struct {
+		name       string
+		request    func(c *Config) any
+		set        func(c *Config)
+		defaultVal any
+		setVal     any
+	}{
+		{
+			name:       "int",
+			request:    func(c *Config) any { return c.GetReloadableIntVar(30, 2, "Test.key").Load() },
+			set:        func(c *Config) { c.Set("Test.key", 7) },
+			defaultVal: 60, setVal: 14,
+		},
+		{
+			name:       "int64",
+			request:    func(c *Config) any { return c.GetReloadableInt64Var(30, 2, "Test.key").Load() },
+			set:        func(c *Config) { c.Set("Test.key", 7) },
+			defaultVal: int64(60), setVal: int64(14),
+		},
+		{
+			name:       "duration",
+			request:    func(c *Config) any { return c.GetReloadableDurationVar(30, time.Second, "Test.key").Load() },
+			set:        func(c *Config) { c.Set("Test.key", 7) },
+			defaultVal: 30 * time.Second, setVal: 7 * time.Second,
+		},
+		{
+			name:       "float64",
+			request:    func(c *Config) any { return c.GetReloadableFloat64Var(1.5, "Test.key").Load() },
+			set:        func(c *Config) { c.Set("Test.key", 2.5) },
+			defaultVal: 1.5, setVal: 2.5,
+		},
+		{
+			// a zero value only shows up as wrong against a non-zero expectation, so bool needs both directions
+			name:       "bool default true",
+			request:    func(c *Config) any { return c.GetReloadableBoolVar(true, "Test.key").Load() },
+			set:        func(c *Config) { c.Set("Test.key", false) },
+			defaultVal: true, setVal: false,
+		},
+		{
+			name:       "bool default false",
+			request:    func(c *Config) any { return c.GetReloadableBoolVar(false, "Test.key").Load() },
+			set:        func(c *Config) { c.Set("Test.key", true) },
+			defaultVal: false, setVal: true,
+		},
+		{
+			name:       "string",
+			request:    func(c *Config) any { return c.GetReloadableStringVar("default", "Test.key").Load() },
+			set:        func(c *Config) { c.Set("Test.key", "configured") },
+			defaultVal: "default", setVal: "configured",
+		},
+		{
+			name:       "stringslice",
+			request:    func(c *Config) any { return c.GetReloadableStringSliceVar([]string{"default"}, "Test.key").Load() },
+			set:        func(c *Config) { c.Set("Test.key", []string{"configured"}) },
+			defaultVal: []string{"default"}, setVal: []string{"configured"},
+		},
+		{
+			name: "stringmap",
+			request: func(c *Config) any {
+				return c.GetReloadableStringMapVar(map[string]any{"k": "default"}, "Test.key").Load()
+			},
+			set:        func(c *Config) { c.Set("Test.key", map[string]any{"k": "configured"}) },
+			defaultVal: map[string]any{"k": "default"}, setVal: map[string]any{"k": "configured"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Run("default", func(t *testing.T) {
+				for _, v := range run(tt.request, nil) {
+					require.Equal(t, tt.defaultVal, v)
+				}
+			})
+			t.Run("configured", func(t *testing.T) {
+				for _, v := range run(tt.request, tt.set) {
+					require.Equal(t, tt.setVal, v)
+				}
+			})
+		})
+	}
 }

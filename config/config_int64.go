@@ -61,7 +61,7 @@ func GetReloadableInt64Var(defaultValue, valueScale int64, orderedKeys ...string
 // WARNING: keys are being looked up in requested order and the value of the first found key is returned,
 // e.g. asking for the same keys but in a different order can result in a different value to be returned
 func (c *Config) GetReloadableInt64Var(defaultValue, valueScale int64, orderedKeys ...string) *Reloadable[int64] {
-	ptr, exists := getOrCreatePointer(
+	ptr := getOrCreatePointer(
 		c.hotReloadableVars, c.hotReloadableVarsDefaults, c.hotReloadableConfig,
 		&c.hotReloadableConfigLock, defaultValue*valueScale,
 		&configValue{
@@ -69,13 +69,11 @@ func (c *Config) GetReloadableInt64Var(defaultValue, valueScale int64, orderedKe
 			defaultValue: defaultValue,
 			keys:         orderedKeys,
 		},
+		func(ptr *Reloadable[int64]) {
+			c.storeInt64Var(defaultValue, valueScale, ptr.store, orderedKeys...)
+		},
 		orderedKeys...,
 	)
-	if !exists {
-		c.storeInt64Var(defaultValue, valueScale, func(v int64) {
-			ptr.store(v)
-		}, orderedKeys...)
-	}
 	return ptr
 }
 
