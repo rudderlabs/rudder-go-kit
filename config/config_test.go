@@ -428,25 +428,32 @@ func TestGetOrCreatePointer(t *testing.T) {
 		dvs = make(map[string]string)
 		cvs = make(map[string]*configValue)
 		rwm sync.RWMutex
+
+		initialized int
+		initialize  = func(*Reloadable[int]) { initialized++ }
 	)
-	p1 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "foo", "bar")
+	p1 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, initialize, "foo", "bar")
 	require.NotNil(t, p1)
+	require.Equal(t, 1, initialized)
 
-	p2 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "foo", "bar")
+	p2 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, initialize, "foo", "bar")
 	require.True(t, p1 == p2)
+	require.Equal(t, 1, initialized, "an existing variable is not initialized again")
 
-	p3 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "bar", "foo")
+	p3 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, initialize, "bar", "foo")
 	require.True(t, p1 != p3)
+	require.Equal(t, 2, initialized)
 
-	p4 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "bar", "foo", "qux")
+	p4 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, initialize, "bar", "foo", "qux")
 	require.True(t, p1 != p4)
+	require.Equal(t, 3, initialized)
 
 	require.PanicsWithError(
 		t,
 		"detected misuse of config variable registered with different default values for \"int:bar,foo,qux\": "+
 			"123 - 456",
 		func() {
-			getOrCreatePointer(m, dvs, cvs, &rwm, 456, &configValue{}, func(*Reloadable[int]) {}, "bar", "foo", "qux")
+			getOrCreatePointer(m, dvs, cvs, &rwm, 456, &configValue{}, initialize, "bar", "foo", "qux")
 		},
 	)
 }
