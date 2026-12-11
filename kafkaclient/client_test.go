@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -654,6 +655,29 @@ func TestConfluentCloud(t *testing.T) {
 	err = c.Ping(context.Background())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "SASL Authentication failed")
+}
+
+func TestCloudHelpersMinTLSVersion(t *testing.T) {
+	helpers := map[string]func(conf Config) (*Client, error){
+		"confluent cloud": func(conf Config) (*Client, error) {
+			return NewConfluentCloud([]string{"localhost:9092"}, "key", "secret", conf)
+		},
+		"azure event hubs": func(conf Config) (*Client, error) {
+			return NewAzureEventHubs([]string{"localhost:9093"}, "connection-string", conf)
+		},
+	}
+	for name, newClient := range helpers {
+		t.Run(name+" default", func(t *testing.T) {
+			c, err := newClient(Config{})
+			require.NoError(t, err)
+			require.Equal(t, uint16(tls.VersionTLS11), c.dialer.TLS.MinVersion)
+		})
+		t.Run(name+" custom minimum", func(t *testing.T) {
+			c, err := newClient(Config{TLS: &TLS{MinVersion: tls.VersionTLS13}})
+			require.NoError(t, err)
+			require.Equal(t, uint16(tls.VersionTLS13), c.dialer.TLS.MinVersion)
+		})
+	}
 }
 
 func TestAzureEventHubsCloud(t *testing.T) {

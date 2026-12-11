@@ -75,6 +75,9 @@ type TLS struct {
 	CACertificate []byte
 	WithSystemCertPool,
 	InsecureSkipVerify bool
+	// MinVersion is the minimum TLS version to accept, as a crypto/tls version constant (e.g. tls.VersionTLS13).
+	// Zero means TLS 1.1.
+	MinVersion uint16
 }
 
 func (c *TLS) build() (*tls.Config, error) {
@@ -84,7 +87,9 @@ func (c *TLS) build() (*tls.Config, error) {
 
 	conf := &tls.Config{ // skipcq: GSC-G402
 		MinVersion: tls.VersionTLS11,
-		MaxVersion: tls.VersionTLS12,
+	}
+	if c.MinVersion != 0 {
+		conf.MinVersion = c.MinVersion
 	}
 
 	if c.InsecureSkipVerify {

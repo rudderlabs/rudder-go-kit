@@ -1,6 +1,7 @@
 package client
 
 import (
+	"crypto/tls"
 	"testing"
 
 	"github.com/segmentio/kafka-go/sasl/plain"
@@ -62,6 +63,18 @@ func TestTLS(t *testing.T) {
 		conf, err := (&TLS{WithSystemCertPool: true}).build()
 		require.NoError(t, err)
 		require.NotNil(t, conf)
+	})
+	t.Run("default versions", func(t *testing.T) {
+		conf, err := (&TLS{WithSystemCertPool: true}).build()
+		require.NoError(t, err)
+		require.Equal(t, uint16(tls.VersionTLS11), conf.MinVersion)
+		require.Zero(t, conf.MaxVersion)
+	})
+	t.Run("custom minimum version", func(t *testing.T) {
+		conf, err := (&TLS{WithSystemCertPool: true, MinVersion: tls.VersionTLS13}).build()
+		require.NoError(t, err)
+		require.Equal(t, uint16(tls.VersionTLS13), conf.MinVersion)
+		require.Zero(t, conf.MaxVersion)
 	})
 	t.Run("it fails with invalid ca cert", func(t *testing.T) {
 		conf, err := (&TLS{CACertificate: []byte("foo")}).build()
