@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.89.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.88.0...v0.89.0) (2026-12-11)
+
+
+### Features
+
+* allow TLS 1.3 and an optional higher minimum TLS version in kafkaclient ([#1319](https://github.com/rudderlabs/rudder-go-kit/issues/1319)) ([89c1209](https://github.com/rudderlabs/rudder-go-kit/commit/89c1209f663938406e6ac4b88dce960e85a49953))
+
+
+### Bug Fixes
+
+* **config:** reloadable values can read as zero when first requested concurrently ([#1320](https://github.com/rudderlabs/rudder-go-kit/issues/1320)) ([d78a1ae](https://github.com/rudderlabs/rudder-go-kit/commit/d78a1aeaef3a7835b10d4c3ef983ca6514e308c4))
+
+
+### Miscellaneous
+
+* **deps:** bump amannn/action-semantic-pull-request from 6.1.3 to 6.1.4 ([#1316](https://github.com/rudderlabs/rudder-go-kit/issues/1316)) ([788b69a](https://github.com/rudderlabs/rudder-go-kit/commit/788b69a1757381322bf081d45474764e53d35b8b))
+* **deps:** bump aws-actions/configure-aws-credentials from 6.3.0 to 6.3.1 ([#1317](https://github.com/rudderlabs/rudder-go-kit/issues/1317)) ([50afe01](https://github.com/rudderlabs/rudder-go-kit/commit/50afe01aa4a4fc3edeb9dbe6067d7df1b3c012ab))
+* **deps:** bump the all group across 1 directory with 7 updates ([#1321](https://github.com/rudderlabs/rudder-go-kit/issues/1321)) ([7b9ba02](https://github.com/rudderlabs/rudder-go-kit/commit/7b9ba027e06723fcdc3baba2b53ef1d5a5e9dc3f))
+
 ## [0.88.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.87.0...v0.88.0) (2026-12-04)
 
 
