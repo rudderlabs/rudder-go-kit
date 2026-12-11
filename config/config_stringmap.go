@@ -67,7 +67,7 @@ func GetReloadableStringMapVar(
 func (c *Config) GetReloadableStringMapVar(
 	defaultValue map[string]any, orderedKeys ...string,
 ) *Reloadable[map[string]any] {
-	ptr, _ := getOrCreatePointer(
+	ptr := getOrCreatePointer(
 		c.hotReloadableVars, c.hotReloadableVarsDefaults, c.hotReloadableConfig,
 		&c.hotReloadableConfigLock, defaultValue,
 		&configValue{

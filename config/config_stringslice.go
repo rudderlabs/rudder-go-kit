@@ -61,7 +61,7 @@ func GetReloadableStringSliceVar(defaultValue []string, orderedKeys ...string) *
 // WARNING: keys are being looked up in requested order and the value of the first found key is returned,
 // e.g. asking for the same keys but in a different order can result in a different value to be returned
 func (c *Config) GetReloadableStringSliceVar(defaultValue []string, orderedKeys ...string) *Reloadable[[]string] {
-	ptr, _ := getOrCreatePointer(
+	ptr := getOrCreatePointer(
 		c.hotReloadableVars, c.hotReloadableVarsDefaults, c.hotReloadableConfig,
 		&c.hotReloadableConfigLock, defaultValue,
 		&configValue{

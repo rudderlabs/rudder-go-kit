@@ -429,21 +429,17 @@ func TestGetOrCreatePointer(t *testing.T) {
 		cvs = make(map[string]*configValue)
 		rwm sync.RWMutex
 	)
-	p1, exists := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "foo", "bar")
+	p1 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "foo", "bar")
 	require.NotNil(t, p1)
-	require.False(t, exists)
 
-	p2, exists := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "foo", "bar")
+	p2 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "foo", "bar")
 	require.True(t, p1 == p2)
-	require.True(t, exists)
 
-	p3, exists := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "bar", "foo")
+	p3 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "bar", "foo")
 	require.True(t, p1 != p3)
-	require.False(t, exists)
 
-	p4, exists := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "bar", "foo", "qux")
+	p4 := getOrCreatePointer(m, dvs, cvs, &rwm, 123, &configValue{}, func(*Reloadable[int]) {}, "bar", "foo", "qux")
 	require.True(t, p1 != p4)
-	require.False(t, exists)
 
 	require.PanicsWithError(
 		t,

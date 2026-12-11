@@ -195,7 +195,7 @@ func getMapKey[T configTypes](defaultValue T, orderedKeys ...string) (string, st
 func getOrCreatePointer[T configTypes](
 	reloadableVars map[string]any, reloadableVarsMisuses map[string]string, reloadableConfigVals map[string]*configValue, // this function MUST receive maps that are already initialized
 	lock *sync.RWMutex, defaultValue T, cv *configValue, initialize func(*Reloadable[T]), orderedKeys ...string,
-) (ptr *Reloadable[T], exists bool) {
+) *Reloadable[T] {
 	key, dv := getMapKey(defaultValue, orderedKeys...)
 	lock.Lock()
 	defer lock.Unlock()
@@ -211,14 +211,14 @@ func getOrCreatePointer[T configTypes](
 		}
 	}()
 	if p, ok := reloadableVars[key]; ok {
-		return p.(*Reloadable[T]), true
+		return p.(*Reloadable[T])
 	}
 	p := &Reloadable[T]{}
 	initialize(p)
 	reloadableVars[key] = p
 	cv.value = p
 	reloadableConfigVals[key] = cv
-	return p, false
+	return p
 }
 
 // bindEnv handles rudder server's unique snake case replacement by registering
