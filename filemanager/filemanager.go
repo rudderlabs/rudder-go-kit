@@ -120,19 +120,40 @@ type Settings struct {
 	// default transport is used. With a proxy from the environment (HTTP_PROXY, HTTPS_PROXY), MINIO and
 	// DIGITAL_OCEAN_SPACES dial the proxy with it, so the dialer sees the proxy's address, not the endpoint's.
 	Dialer *net.Dialer
+	// AllowDefaultCredentialChain lets the S3 and S3_DATALAKE providers fall back to the
+	// AWS SDK default credential chain (the service's own identity) when Config has no role and no static key pair.
+	// Set it only for storage the service owns. Never set it for storage that customer settings select.
+	// A config that selects credentials only through sharedConfigProfile also needs it.
+	// When false, the DefaultCredentialChainKey setting in Conf decides. By default the manager's first request
+	// returns awsutil.ErrDefaultCredentialChainNotAllowed. A named role with roleBasedAuth false and no static keys
+	// (awsutil.ErrRoleBasedAuthDisabled), or half a key pair (awsutil.ErrIncompleteStaticKeys), is refused even
+	// with this field set. DIGITAL_OCEAN_SPACES ignores the field and always needs a static key pair.
+	AllowDefaultCredentialChain bool
 }
 
-// ManagerOption configures a file manager built by NewMinioManager, NewDigitalOceanManager or NewOSSManager.
+// ManagerOption configures a file manager built by NewS3Manager, NewMinioManager, NewDigitalOceanManager or NewOSSManager.
 type ManagerOption func(*managerOptions)
 
 type managerOptions struct {
-	dialer *net.Dialer
+	dialer                 *net.Dialer
+	defaultCredentialChain bool
+	defaultChainMode       string // the DefaultCredentialChainKey value; empty means not given
 }
 
 // WithDialer makes the manager open its TCP connections to the storage endpoint with d.
 // The manager's HTTP transport is otherwise the one it uses without a dialer. A nil d changes nothing.
 func WithDialer(d *net.Dialer) ManagerOption {
 	return func(o *managerOptions) { o.dialer = d }
+}
+
+// WithDefaultCredentialChain lets NewS3Manager use the AWS SDK default credential chain
+// when the config has no role and no static key pair. See Settings.AllowDefaultCredentialChain.
+func WithDefaultCredentialChain() ManagerOption {
+	return func(o *managerOptions) { o.defaultCredentialChain = true }
+}
+
+func withDefaultChainMode(mode string) ManagerOption {
+	return func(o *managerOptions) { o.defaultChainMode = mode }
 }
 
 // dialerWithDefaults returns a copy of d where a zero Timeout or KeepAlive is replaced by the given defaults.
@@ -169,9 +190,18 @@ func New(settings *Settings) (FileManager, error) {
 		conf = config.Default
 	}
 
+	awsOpts := []ManagerOption{withDefaultChainMode(conf.GetStringVar(DefaultCredentialChainRefuse, DefaultCredentialChainKey))}
+	if settings.AllowDefaultCredentialChain {
+		awsOpts = append(awsOpts, WithDefaultCredentialChain())
+	}
+
 	switch settings.Provider {
 	case "S3_DATALAKE", "S3":
-		return NewS3Manager(conf, settings.Config, log, getDefaultTimeout(conf, settings.Provider))
+		m, err := NewS3Manager(conf, settings.Config, log, getDefaultTimeout(conf, settings.Provider), awsOpts...)
+		if err != nil {
+			return nil, err // an untyped nil, so callers can compare the FileManager with nil
+		}
+		return m, nil
 	case "ALIBABA_OSS":
 		return NewOSSManager(conf, settings.Config, log, getDefaultTimeout(conf, settings.Provider), WithDialer(settings.Dialer))
 	case "GCS":
@@ -183,7 +213,11 @@ func New(settings *Settings) (FileManager, error) {
 	case "MINIO":
 		return NewMinioManager(settings.Config, log, getDefaultTimeout(conf, settings.Provider), WithDialer(settings.Dialer))
 	case "DIGITAL_OCEAN_SPACES":
-		return NewDigitalOceanManager(settings.Config, log, getDefaultTimeout(conf, settings.Provider), WithDialer(settings.Dialer))
+		m, err := NewDigitalOceanManager(settings.Config, log, getDefaultTimeout(conf, settings.Provider), append(awsOpts, WithDialer(settings.Dialer))...)
+		if err != nil {
+			return nil, err
+		}
+		return m, nil
 	}
 	return nil, fmt.Errorf("%w: %s", ErrInvalidServiceProvider, settings.Provider)
 }

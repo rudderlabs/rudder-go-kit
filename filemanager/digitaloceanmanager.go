@@ -46,6 +46,7 @@ type digitalOceanManager struct {
 	dialer *net.Dialer
 
 	sessionConfig *awsutil.SessionConfig
+	credentials   credentialPolicy
 	client        *s3.Client
 	clientMu      sync.Mutex
 }
@@ -62,6 +63,9 @@ func NewDigitalOceanManager(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create DigitalOcean session config: %w", err)
 	}
+	options := applyManagerOptions(opts)
+	// Spaces cannot use AWS roles. Without this, a role in the config makes the service's own AWS identity call STS.
+	sessionConfig.RoleBasedAuth = false
 
 	// DigitalOcean Spaces requires a region, but it's often embedded in the endpoint
 	if doConfig.Region == nil || *doConfig.Region == "" {
@@ -76,8 +80,10 @@ func NewDigitalOceanManager(
 			defaultTimeout: defaultTimeout,
 		},
 		config:        &doConfig,
-		dialer:        applyManagerOptions(opts).dialer,
+		dialer:        options.dialer,
 		sessionConfig: sessionConfig,
+		// Spaces does not accept the service's AWS identity, so the default chain is never a valid choice here.
+		credentials: credentialPolicy{mode: DefaultCredentialChainRefuse},
 	}, nil
 }
 
@@ -91,6 +97,10 @@ func (m *digitalOceanManager) getClient(ctx context.Context) (*s3.Client, error)
 
 	if m.config.Bucket == "" {
 		return nil, errors.New("no storage bucket configured to downloader")
+	}
+
+	if err := m.credentials.check(m.sessionConfig, m.logger, "DIGITAL_OCEAN_SPACES", m.config.Bucket); err != nil {
+		return nil, fmt.Errorf("selecting DigitalOcean credentials: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, m.getTimeout())
