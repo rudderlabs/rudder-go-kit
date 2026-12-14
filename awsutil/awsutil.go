@@ -37,6 +37,9 @@ type SessionConfig struct {
 	Timeout             *time.Duration `mapstructure:"timeout"`
 	SharedConfigProfile string         `mapstructure:"sharedConfigProfile"`
 	MaxIdleConnsPerHost int            `mapstructure:"maxIdleConnsPerHost"`
+	// FreshCredentials skips the process-wide shared credentials, for callers that hand credentials to another
+	// system (e.g. a warehouse COPY) and need their full lifetime. Set in code only, never from destination config.
+	FreshCredentials bool `mapstructure:"-"`
 }
 
 // CreateAWSConfig creates an AWS config using the provided SessionConfig.
@@ -56,13 +59,18 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 	}
 
 	httpClient := configureHTTPClient(config)
-	// Handle credentials - either role-based or static
-	if config.RoleBasedAuth {
+	// Handle credentials - shared, role-based or static
+	if shareCredentials(config) {
+		awsCredentials, err = sharedCredentialsFor(ctx, config)
+		if err != nil {
+			return zero, fmt.Errorf("awsutil: failed to create shared credentials: %w", err)
+		}
+	} else if config.RoleBasedAuth {
 		awsCredentials, err = createV2CredentialsForRole(ctx, httpClient, config)
 		if err != nil {
 			return zero, fmt.Errorf("awsutil: failed to create credentials for role: %w", err)
 		}
-	} else if config.AccessKeyID != "" && config.AccessKey != "" {
+	} else if hasStaticKeys(config) {
 		awsCredentials = credentials.NewStaticCredentialsProvider(config.AccessKeyID, config.AccessKey, config.SessionToken)
 	}
 
@@ -76,9 +84,7 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 	// Without a role or static keys the SDK default credential chain is used; on EKS that is IRSA web
 	// identity, which then assumes its role with RoleSessionName as the session name.
 	if !config.RoleBasedAuth && config.RoleSessionName != "" {
-		optFuncs = append(optFuncs, awsconfig.WithWebIdentityRoleCredentialOptions(func(o *stscreds.WebIdentityRoleOptions) {
-			o.RoleSessionName = config.RoleSessionName
-		}))
+		optFuncs = append(optFuncs, webIdentitySessionName(config.RoleSessionName))
 	}
 
 	// Add shared config profile if specified
@@ -92,35 +98,106 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 		return zero, fmt.Errorf("awsutil: failed to load AWS config: %w", err)
 	}
 
-	// Credentials are fetched lazily, so swapping in the shared provider costs no STS call.
-	if tokenFile := os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE"); tokenFile != "" && (config.RoleBasedAuth || awsCredentials == nil) {
-		shared, _ := sharedCredentials.LoadOrStore(credentialsKey{
-			webIdentityTokenFile: tokenFile,
-			webIdentityRoleARN:   os.Getenv("AWS_ROLE_ARN"),
-			region:               config.Region,
-			profile:              config.SharedConfigProfile,
-			roleBasedAuth:        config.RoleBasedAuth,
-			iamRoleARN:           config.IAMRoleARN,
-			externalID:           config.ExternalID,
-			roleSessionName:      roleSessionName(config),
-		}, cfg.Credentials)
-		cfg.Credentials = shared.(aws.CredentialsProvider)
-	}
-
 	return cfg, nil
 }
 
-// sharedCredentials holds one credentials provider per credentialsKey for the life of the process. Callers create a
-// config for every upload or client; without it each one exchanges the IRSA web identity token again (an STS
-// AssumeRoleWithWebIdentity call, plus AssumeRole for role-based auth) instead of reusing cached credentials.
-// ponytail: never evicted, one entry per distinct region and role seen; add eviction if that set grows unbounded.
-var sharedCredentials sync.Map
+func hasStaticKeys(config *SessionConfig) bool {
+	return config.AccessKeyID != "" && config.AccessKey != ""
+}
+
+func webIdentitySessionName(name string) awsconfig.LoadOptionsFunc {
+	return awsconfig.WithWebIdentityRoleCredentialOptions(func(o *stscreds.WebIdentityRoleOptions) {
+		o.RoleSessionName = name
+	})
+}
+
+// Shared credentials: callers create a config for every upload or client. Without sharing, each config exchanges
+// the IRSA web identity token again (an STS AssumeRoleWithWebIdentity call, plus AssumeRole for role-based auth)
+// instead of reusing cached credentials.
+const (
+	maxSharedCredentials = 10_000
+	// sharedExpiryWindow refreshes shared credentials this long before they expire, so a request is never signed
+	// with credentials that expire while it runs. AssumeRole credentials last 15m, so it must stay well below that.
+	sharedExpiryWindow = 5 * time.Minute
+)
+
+var (
+	sharedMu          sync.Mutex
+	sharedCredentials = map[credentialsKey]aws.CredentialsProvider{}
+	// sharedHTTPClient is used for the STS calls of shared credentials, so no caller's Timeout or transport,
+	// which can come from destination config, decides how every other caller's credentials refresh.
+	sharedHTTPClient = &http.Client{Timeout: time.Minute}
+)
 
 type credentialsKey struct {
-	webIdentityTokenFile, webIdentityRoleARN string
-	region, profile                          string
-	roleBasedAuth                            bool
-	iamRoleARN, externalID, roleSessionName  string
+	webIdentityTokenFile, webIdentityRoleARN         string
+	region, profile                                  string
+	roleBasedAuth                                    bool
+	iamRoleARN, externalID, roleSessionName, service string
+}
+
+// shareCredentials is true when IRSA is in use and the config uses the default chain or a role, not static keys.
+func shareCredentials(config *SessionConfig) bool {
+	return !config.FreshCredentials &&
+		os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != "" &&
+		(config.RoleBasedAuth || !hasStaticKeys(config))
+}
+
+// sharedCredentialsFor returns the process-wide credentials for config, creating them on first use. Past
+// maxSharedCredentials entries it returns new credentials without storing them.
+func sharedCredentialsFor(ctx context.Context, config *SessionConfig) (aws.CredentialsProvider, error) {
+	key := credentialsKey{
+		webIdentityTokenFile: os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE"),
+		webIdentityRoleARN:   os.Getenv("AWS_ROLE_ARN"),
+		region:               config.Region,
+		profile:              config.SharedConfigProfile,
+		roleBasedAuth:        config.RoleBasedAuth,
+		iamRoleARN:           config.IAMRoleARN,
+		externalID:           config.ExternalID,
+		roleSessionName:      config.RoleSessionName,
+		service:              config.Service,
+	}
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	if p, ok := sharedCredentials[key]; ok {
+		return p, nil
+	}
+	p, err := newSharedCredentials(ctx, config)
+	if err != nil {
+		return nil, err
+	}
+	if len(sharedCredentials) < maxSharedCredentials {
+		sharedCredentials[key] = p
+	}
+	return p, nil
+}
+
+// newSharedCredentials makes no STS call: credentials are fetched on first use.
+func newSharedCredentials(ctx context.Context, config *SessionConfig) (aws.CredentialsProvider, error) {
+	expiryWindow := func(o *aws.CredentialsCacheOptions) { o.ExpiryWindow = sharedExpiryWindow }
+	if config.RoleBasedAuth {
+		p, err := createV2CredentialsForRole(ctx, sharedHTTPClient, config)
+		if err != nil {
+			return nil, err
+		}
+		return aws.NewCredentialsCache(p, expiryWindow), nil
+	}
+	optFuncs := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithRegion(config.Region),
+		awsconfig.WithHTTPClient(sharedHTTPClient),
+		awsconfig.WithCredentialsCacheOptions(expiryWindow),
+	}
+	if config.RoleSessionName != "" {
+		optFuncs = append(optFuncs, webIdentitySessionName(config.RoleSessionName))
+	}
+	if config.SharedConfigProfile != "" {
+		optFuncs = append(optFuncs, awsconfig.WithSharedConfigProfile(config.SharedConfigProfile))
+	}
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, optFuncs...)
+	if err != nil {
+		return nil, err
+	}
+	return cfg.Credentials, nil
 }
 
 // configureHTTPClient creates an HTTP client with the configuration settings
