@@ -2,15 +2,19 @@ package awsutil
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
+	lru "github.com/hashicorp/golang-lru"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,66 +84,182 @@ func TestCreateAWSConfigWebIdentitySessionName(t *testing.T) {
 
 // Configs created again and again, as callers do for every upload, must share credentials: one STS exchange per
 // distinct role, not one per config. Configs that differ in role, external ID, static keys or FreshCredentials must not.
-func TestCreateAWSConfigSharesWebIdentityCredentials(t *testing.T) {
-	var webIdentityCalls, assumeRoleCalls atomic.Int32
-	sts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// fakeSTS counts the calls per STS action and returns credentials whose access key ID is "IRSA" for a web identity
+// exchange and the external ID for an assumed role.
+type fakeSTS struct {
+	*httptest.Server
+	webIdentityCalls, assumeRoleCalls atomic.Int32
+}
+
+func newFakeSTS(t *testing.T) *fakeSTS {
+	f := &fakeSTS{}
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		action, keyID := r.Form.Get("Action"), "IRSA"
 		if action == "AssumeRoleWithWebIdentity" {
-			webIdentityCalls.Add(1)
+			f.webIdentityCalls.Add(1)
 		} else {
-			assumeRoleCalls.Add(1)
-			keyID = r.Form.Get("ExternalId") // tells apart the credentials of each role session
+			f.assumeRoleCalls.Add(1)
+			keyID = r.Form.Get("ExternalId")
 		}
 		w.Header().Set("Content-Type", "text/xml")
 		_, _ = w.Write([]byte(`<` + action + `Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><` + action + `Result>
 <Credentials><AccessKeyId>` + keyID + `</AccessKeyId><SecretAccessKey>secret</SecretAccessKey><SessionToken>token</SessionToken>
 <Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></` + action + `Result></` + action + `Response>`))
 	}))
-	t.Cleanup(sts.Close)
+	t.Cleanup(f.Close)
+	return f
+}
 
-	tokenFile := filepath.Join(t.TempDir(), "token")
+// irsaEnv sets the environment of an EKS pod with IRSA, with STS at stsURL, and returns the AWS config file path.
+func irsaEnv(t *testing.T, stsURL string) (configFile string) {
+	dir := t.TempDir()
+	tokenFile, configFile := filepath.Join(dir, "token"), filepath.Join(dir, "config")
 	require.NoError(t, os.WriteFile(tokenFile, []byte("irsa-jwt"), 0o600))
 	for k, v := range map[string]string{
 		"AWS_ROLE_ARN":                "arn:aws:iam::422074288268:role/data-plane-service-account",
 		"AWS_WEB_IDENTITY_TOKEN_FILE": tokenFile,
-		"AWS_ENDPOINT_URL_STS":        sts.URL,
+		"AWS_ENDPOINT_URL_STS":        stsURL,
 		"AWS_PROFILE":                 "",
 		"AWS_ACCESS_KEY_ID":           "",
 		"AWS_SECRET_ACCESS_KEY":       "",
-		"AWS_CONFIG_FILE":             filepath.Join(t.TempDir(), "none"),
-		"AWS_SHARED_CREDENTIALS_FILE": filepath.Join(t.TempDir(), "none"),
+		"AWS_CONFIG_FILE":             configFile,
+		"AWS_SHARED_CREDENTIALS_FILE": filepath.Join(dir, "none"),
 	} {
 		t.Setenv(k, v)
 	}
+	return configFile
+}
 
-	retrieve := func(sc SessionConfig) string {
-		cfg, err := CreateAWSConfig(t.Context(), &sc)
-		require.NoError(t, err)
-		creds, err := cfg.Credentials.Retrieve(t.Context())
-		require.NoError(t, err)
-		return creds.AccessKeyID
-	}
+func retrieveAccessKeyID(t *testing.T, sc SessionConfig) string {
+	cfg, err := CreateAWSConfig(t.Context(), &sc)
+	require.NoError(t, err)
+	creds, err := cfg.Credentials.Retrieve(t.Context())
+	require.NoError(t, err)
+	return creds.AccessKeyID
+}
+
+func TestCreateAWSConfigSharesWebIdentityCredentials(t *testing.T) {
+	plain := SessionConfig{Region: "us-east-1", Service: "S3"}
 	role := SessionConfig{Region: "us-east-1", Service: "S3", RoleBasedAuth: true, IAMRoleARN: "arn:aws:iam::123456789012:role/customer", ExternalID: "workspace-1"}
-	for range 3 {
-		require.Equal(t, "IRSA", retrieve(SessionConfig{Region: "us-east-1", Service: "S3"}))
-		require.Equal(t, "workspace-1", retrieve(role))
+	withExternalID := func(id string) SessionConfig {
+		sc := role
+		sc.ExternalID = id
+		return sc
 	}
-	require.EqualValues(t, 2, webIdentityCalls.Load(), "one web identity exchange for the default chain, one under the role")
-	require.EqualValues(t, 1, assumeRoleCalls.Load())
 
-	otherRole := role
-	otherRole.ExternalID = "workspace-2"
-	require.Equal(t, "workspace-2", retrieve(otherRole), "a different external ID is a different role session")
-	require.EqualValues(t, 2, assumeRoleCalls.Load())
+	t.Run("one exchange for many configs", func(t *testing.T) {
+		sts := newFakeSTS(t)
+		irsaEnv(t, sts.URL)
 
-	require.Equal(t, "AKIASTATIC", retrieve(SessionConfig{Region: "us-east-1", Service: "S3", AccessKeyID: "AKIASTATIC", AccessKey: "secret"}))
+		var wg sync.WaitGroup
+		for range 10 {
+			wg.Go(func() {
+				for _, sc := range []SessionConfig{plain, role} {
+					cfg, err := CreateAWSConfig(t.Context(), &sc)
+					if assert.NoError(t, err) {
+						_, err = cfg.Credentials.Retrieve(t.Context())
+						assert.NoError(t, err)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain))
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		require.EqualValues(t, 1, sts.webIdentityCalls.Load(), "the role is assumed with the same IRSA credentials")
+		require.EqualValues(t, 1, sts.assumeRoleCalls.Load())
 
-	webIdentityBefore := webIdentityCalls.Load()
-	require.Equal(t, "IRSA", retrieve(SessionConfig{Region: "us-east-1", Service: "S3", FreshCredentials: true}))
-	require.Equal(t, webIdentityBefore+1, webIdentityCalls.Load(), "FreshCredentials skips the shared credentials")
+		require.Equal(t, "workspace-2", retrieveAccessKeyID(t, withExternalID("workspace-2")), "a different external ID is a different role session")
+		require.EqualValues(t, 2, sts.assumeRoleCalls.Load())
 
-	// A caller's timeout, which can come from destination config, must not decide how shared credentials refresh.
-	tiny := time.Nanosecond
-	require.Equal(t, "IRSA", retrieve(SessionConfig{Region: "eu-west-1", Service: "S3", Timeout: &tiny}))
+		require.Equal(t, "AKIASTATIC", retrieveAccessKeyID(t, SessionConfig{Region: "us-east-1", Service: "S3", AccessKeyID: "AKIASTATIC", AccessKey: "secret"}))
+
+		fresh := plain
+		fresh.FreshCredentials = true
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, fresh))
+		require.EqualValues(t, 2, sts.webIdentityCalls.Load(), "FreshCredentials skips the shared credentials")
+
+		// A caller's timeout, which can come from destination config, must not decide how shared credentials refresh.
+		tiny := time.Nanosecond
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, SessionConfig{Region: "eu-west-1", Service: "S3", Timeout: &tiny}))
+
+		_, err := CreateAWSConfig(t.Context(), &SessionConfig{Region: "us-east-1", RoleBasedAuth: true, IAMRoleARN: role.IAMRoleARN})
+		require.ErrorContains(t, err, "externalID is required")
+	})
+
+	// The SDK prefers a named profile and access keys in the environment to IRSA. Those are not shared, so a new
+	// config signs as the principal that is configured now, not as the one that was configured first.
+	t.Run("rotated profile", func(t *testing.T) {
+		sts := newFakeSTS(t)
+		configFile := irsaEnv(t, sts.URL)
+		profile := func(keyID string) {
+			require.NoError(t, os.WriteFile(configFile, []byte("[profile p]\naws_access_key_id = "+keyID+"\naws_secret_access_key = secret\n"), 0o600))
+		}
+		sc := SessionConfig{Region: "us-east-1", Service: "S3", SharedConfigProfile: "p"}
+
+		profile("AKIAOLD")
+		require.Equal(t, "AKIAOLD", retrieveAccessKeyID(t, sc))
+		profile("AKIANEW")
+		require.Equal(t, "AKIANEW", retrieveAccessKeyID(t, sc))
+		require.Zero(t, sts.webIdentityCalls.Load())
+	})
+
+	t.Run("rotated environment keys", func(t *testing.T) {
+		sts := newFakeSTS(t)
+		irsaEnv(t, sts.URL)
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+
+		t.Setenv("AWS_ACCESS_KEY_ID", "AKIAOLD")
+		require.Equal(t, "AKIAOLD", retrieveAccessKeyID(t, plain))
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		t.Setenv("AWS_ACCESS_KEY_ID", "AKIANEW")
+		require.Equal(t, "AKIANEW", retrieveAccessKeyID(t, plain))
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		require.Zero(t, sts.webIdentityCalls.Load())
+		require.EqualValues(t, 2, sts.assumeRoleCalls.Load(), "the role is assumed again with the keys that are configured now")
+	})
+
+	t.Run("changed STS endpoint", func(t *testing.T) {
+		retired, current := newFakeSTS(t), newFakeSTS(t)
+		configFile := irsaEnv(t, "")
+		require.NoError(t, os.Unsetenv("AWS_ENDPOINT_URL_STS")) // the endpoint comes from the mounted config file
+		endpoint := func(url string) {
+			require.NoError(t, os.WriteFile(configFile, []byte("[default]\nendpoint_url = "+url+"\n"), 0o600))
+		}
+
+		endpoint(retired.URL)
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain))
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		endpoint(current.URL)
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain))
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		require.EqualValues(t, 1, retired.webIdentityCalls.Load(), "no token goes to the retired endpoint after the change")
+		require.EqualValues(t, 1, retired.assumeRoleCalls.Load())
+		require.EqualValues(t, 1, current.webIdentityCalls.Load())
+		require.EqualValues(t, 1, current.assumeRoleCalls.Load())
+
+		t.Setenv("AWS_ROLE_SESSION_NAME", "renamed")
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain))
+		require.EqualValues(t, 2, current.webIdentityCalls.Load(), "a new session name is a new session")
+	})
+
+	t.Run("destinations out of use make room", func(t *testing.T) {
+		sts := newFakeSTS(t)
+		irsaEnv(t, sts.URL)
+		saved := sharedCredentials
+		t.Cleanup(func() { sharedCredentials = saved })
+		sharedCredentials, _ = lru.New(3) // the IRSA identity and two roles
+
+		for i := range 10 {
+			require.Equal(t, fmt.Sprint("old-", i), retrieveAccessKeyID(t, withExternalID(fmt.Sprint("old-", i))))
+		}
+		require.EqualValues(t, 10, sts.assumeRoleCalls.Load())
+		for range 3 {
+			require.Equal(t, "active-1", retrieveAccessKeyID(t, withExternalID("active-1")))
+			require.Equal(t, "active-2", retrieveAccessKeyID(t, withExternalID("active-2")))
+		}
+		require.EqualValues(t, 12, sts.assumeRoleCalls.Load(), "active destinations are shared again after the cache was full")
+		require.EqualValues(t, 1, sts.webIdentityCalls.Load())
+	})
 }

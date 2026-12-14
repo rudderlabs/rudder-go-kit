@@ -18,6 +18,7 @@ import (
 	s3manager "github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	lru "github.com/hashicorp/golang-lru"
 	"github.com/mitchellh/mapstructure"
 )
 
@@ -59,18 +60,16 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 	}
 
 	httpClient := configureHTTPClient(config)
+	share := shareCredentials(config)
 	// Handle credentials - shared, role-based or static
-	if shareCredentials(config) {
-		awsCredentials, err = sharedCredentialsFor(ctx, config)
-		if err != nil {
-			return zero, fmt.Errorf("awsutil: failed to create shared credentials: %w", err)
-		}
-	} else if config.RoleBasedAuth {
+	switch {
+	case share: // decided once the config is loaded, see useSharedCredentials
+	case config.RoleBasedAuth:
 		awsCredentials, err = createV2CredentialsForRole(ctx, httpClient, config)
 		if err != nil {
 			return zero, fmt.Errorf("awsutil: failed to create credentials for role: %w", err)
 		}
-	} else if hasStaticKeys(config) {
+	case hasStaticKeys(config):
 		awsCredentials = credentials.NewStaticCredentialsProvider(config.AccessKeyID, config.AccessKey, config.SessionToken)
 	}
 
@@ -97,6 +96,11 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 	if err != nil {
 		return zero, fmt.Errorf("awsutil: failed to load AWS config: %w", err)
 	}
+	if share {
+		if err := useSharedCredentials(ctx, &cfg, httpClient, config); err != nil {
+			return zero, err
+		}
+	}
 
 	return cfg, nil
 }
@@ -122,82 +126,102 @@ const (
 )
 
 var (
-	sharedMu          sync.Mutex
-	sharedCredentials = map[credentialsKey]aws.CredentialsProvider{}
+	sharedMu sync.Mutex
+	// sharedCredentials is least recently used, so destinations that are no longer in use make room for new ones.
+	sharedCredentials, _ = lru.New(maxSharedCredentials)
 	// sharedHTTPClient is used for the STS calls of shared credentials, so no caller's Timeout or transport,
 	// which can come from destination config, decides how every other caller's credentials refresh.
 	sharedHTTPClient = &http.Client{Timeout: time.Minute}
 )
 
+// credentialsKey is everything that decides which identity shared credentials are for and where they come from.
+// New configs read it again, so a change to any of it (e.g. a new STS endpoint) is not served from older entries.
 type credentialsKey struct {
-	webIdentityTokenFile, webIdentityRoleARN         string
-	region, profile                                  string
+	// IRSA identity, as the SDK default chain resolves it from the environment
+	tokenFile, roleARN, sessionName string
+	region, stsEndpoint             string
+	// role assumed with that identity, for role-based auth
 	roleBasedAuth                                    bool
 	iamRoleARN, externalID, roleSessionName, service string
 }
 
-// shareCredentials is true when IRSA is in use and the config uses the default chain or a role, not static keys.
+// shareCredentials is true when the config uses the SDK default chain, directly or as the source of a role, and
+// the environment has an IRSA token file. A named profile is excluded: the SDK prefers it to IRSA.
 func shareCredentials(config *SessionConfig) bool {
 	return !config.FreshCredentials &&
+		config.SharedConfigProfile == "" &&
 		os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != "" &&
 		(config.RoleBasedAuth || !hasStaticKeys(config))
 }
 
-// sharedCredentialsFor returns the process-wide credentials for config, creating them on first use. Past
-// maxSharedCredentials entries it returns new credentials without storing them.
-func sharedCredentialsFor(ctx context.Context, config *SessionConfig) (aws.CredentialsProvider, error) {
-	key := credentialsKey{
-		webIdentityTokenFile: os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE"),
-		webIdentityRoleARN:   os.Getenv("AWS_ROLE_ARN"),
-		region:               config.Region,
-		profile:              config.SharedConfigProfile,
-		roleBasedAuth:        config.RoleBasedAuth,
-		iamRoleARN:           config.IAMRoleARN,
-		externalID:           config.ExternalID,
-		roleSessionName:      config.RoleSessionName,
-		service:              config.Service,
+// useSharedCredentials replaces cfg.Credentials, the SDK default chain, with shared credentials if that chain
+// resolved to IRSA. Any other source (e.g. access keys in the environment, which the SDK prefers to IRSA) is used
+// as before, so every new config reads it again.
+func useSharedCredentials(ctx context.Context, cfg *aws.Config, httpClient *http.Client, config *SessionConfig) error {
+	if aws.IsCredentialsProvider(cfg.Credentials, (*stscreds.WebIdentityRoleProvider)(nil)) {
+		p, err := sharedCredentialsFor(*cfg, config)
+		if err != nil {
+			return fmt.Errorf("awsutil: failed to create shared credentials: %w", err)
+		}
+		cfg.Credentials = p
+		return nil
 	}
-	sharedMu.Lock()
-	defer sharedMu.Unlock()
-	if p, ok := sharedCredentials[key]; ok {
-		return p, nil
+	if config.RoleBasedAuth {
+		p, err := createV2CredentialsForRole(ctx, httpClient, config)
+		if err != nil {
+			return fmt.Errorf("awsutil: failed to create credentials for role: %w", err)
+		}
+		cfg.Credentials = aws.NewCredentialsCache(p)
 	}
-	p, err := newSharedCredentials(ctx, config)
-	if err != nil {
-		return nil, err
-	}
-	if len(sharedCredentials) < maxSharedCredentials {
-		sharedCredentials[key] = p
-	}
-	return p, nil
+	return nil
 }
 
-// newSharedCredentials makes no STS call: credentials are fetched on first use.
-func newSharedCredentials(ctx context.Context, config *SessionConfig) (aws.CredentialsProvider, error) {
-	expiryWindow := func(o *aws.CredentialsCacheOptions) { o.ExpiryWindow = sharedExpiryWindow }
-	if config.RoleBasedAuth {
-		p, err := createV2CredentialsForRole(ctx, sharedHTTPClient, config)
-		if err != nil {
-			return nil, err
-		}
-		return aws.NewCredentialsCache(p, expiryWindow), nil
+// sharedCredentialsFor returns the process-wide credentials for config: the IRSA identity, or the role assumed
+// with it. cfg is the config loaded for this caller. It makes no network or file call, so the lock is short.
+func sharedCredentialsFor(cfg aws.Config, config *SessionConfig) (aws.CredentialsProvider, error) {
+	if config.RoleBasedAuth && config.ExternalID == "" {
+		return nil, errExternalIDRequired
 	}
-	optFuncs := []func(*awsconfig.LoadOptions) error{
-		awsconfig.WithRegion(config.Region),
-		awsconfig.WithHTTPClient(sharedHTTPClient),
-		awsconfig.WithCredentialsCacheOptions(expiryWindow),
+	cfg.HTTPClient, cfg.Credentials = sharedHTTPClient, nil
+	stsClient := sts.NewFromConfig(cfg)
+	key := credentialsKey{
+		tokenFile:   os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE"),
+		roleARN:     os.Getenv("AWS_ROLE_ARN"),
+		sessionName: os.Getenv("AWS_ROLE_SESSION_NAME"),
+		region:      cfg.Region,
+		stsEndpoint: aws.ToString(stsClient.Options().BaseEndpoint),
 	}
-	if config.RoleSessionName != "" {
-		optFuncs = append(optFuncs, webIdentitySessionName(config.RoleSessionName))
+	if !config.RoleBasedAuth && config.RoleSessionName != "" {
+		key.sessionName = config.RoleSessionName
 	}
-	if config.SharedConfigProfile != "" {
-		optFuncs = append(optFuncs, awsconfig.WithSharedConfigProfile(config.SharedConfigProfile))
+	webIdentity := func() aws.CredentialsProvider {
+		return stscreds.NewWebIdentityRoleProvider(stsClient, key.roleARN, stscreds.IdentityTokenFile(key.tokenFile),
+			func(o *stscreds.WebIdentityRoleOptions) { o.RoleSessionName = key.sessionName })
 	}
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, optFuncs...)
-	if err != nil {
-		return nil, err
+
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	cfg.Credentials = getOrAddShared(key, webIdentity)
+	if !config.RoleBasedAuth {
+		return cfg.Credentials, nil
 	}
-	return cfg.Credentials, nil
+	key.roleBasedAuth, key.iamRoleARN, key.externalID = true, config.IAMRoleARN, config.ExternalID
+	key.roleSessionName, key.service = config.RoleSessionName, config.Service
+	return getOrAddShared(key, func() aws.CredentialsProvider {
+		return newAssumeRoleProvider(sts.NewFromConfig(cfg), config)
+	}), nil
+}
+
+// getOrAddShared needs sharedMu. New credentials are fetched on first use, not here.
+func getOrAddShared(key credentialsKey, newProvider func() aws.CredentialsProvider) aws.CredentialsProvider {
+	if p, ok := sharedCredentials.Get(key); ok {
+		return p.(aws.CredentialsProvider)
+	}
+	p := aws.NewCredentialsCache(newProvider(), func(o *aws.CredentialsCacheOptions) {
+		o.ExpiryWindow = sharedExpiryWindow
+	})
+	sharedCredentials.Add(key, p)
+	return p
 }
 
 // configureHTTPClient creates an HTTP client with the configuration settings
@@ -243,7 +267,7 @@ func configureHTTPClient(config *SessionConfig) *http.Client {
 // This is the v2 equivalent of createCredentialsForRole in v1.
 func createV2CredentialsForRole(ctx context.Context, httpClient *http.Client, config *SessionConfig) (aws.CredentialsProvider, error) {
 	if config.ExternalID == "" {
-		return nil, errors.New("awsutil: externalID is required for IAM role")
+		return nil, errExternalIDRequired
 	}
 
 	// Create base config for STS operations
@@ -258,17 +282,17 @@ func createV2CredentialsForRole(ctx context.Context, httpClient *http.Client, co
 		return nil, fmt.Errorf("awsutil: failed to load default config for role: %w", err)
 	}
 
-	// Create STS client for assuming role
-	client := sts.NewFromConfig(cfg)
+	return newAssumeRoleProvider(sts.NewFromConfig(cfg), config), nil
+}
 
-	// Create role options
-	roleOptions := func(o *stscreds.AssumeRoleOptions) {
+var errExternalIDRequired = errors.New("awsutil: externalID is required for IAM role")
+
+// newAssumeRoleProvider assumes config's IAM role with client, whose credentials are the source identity.
+func newAssumeRoleProvider(client *sts.Client, config *SessionConfig) aws.CredentialsProvider {
+	return stscreds.NewAssumeRoleProvider(client, config.IAMRoleARN, func(o *stscreds.AssumeRoleOptions) {
 		o.ExternalID = aws.String(config.ExternalID)
 		o.RoleSessionName = roleSessionName(config)
-	}
-
-	// Return role credentials provider
-	return stscreds.NewAssumeRoleProvider(client, config.IAMRoleARN, roleOptions), nil
+	})
 }
 
 // roleSessionName is config.RoleSessionName when set, else the per-service default.
