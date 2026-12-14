@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -90,7 +92,35 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 		return zero, fmt.Errorf("awsutil: failed to load AWS config: %w", err)
 	}
 
+	// Credentials are fetched lazily, so swapping in the shared provider costs no STS call.
+	if tokenFile := os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE"); tokenFile != "" && (config.RoleBasedAuth || awsCredentials == nil) {
+		shared, _ := sharedCredentials.LoadOrStore(credentialsKey{
+			webIdentityTokenFile: tokenFile,
+			webIdentityRoleARN:   os.Getenv("AWS_ROLE_ARN"),
+			region:               config.Region,
+			profile:              config.SharedConfigProfile,
+			roleBasedAuth:        config.RoleBasedAuth,
+			iamRoleARN:           config.IAMRoleARN,
+			externalID:           config.ExternalID,
+			roleSessionName:      roleSessionName(config),
+		}, cfg.Credentials)
+		cfg.Credentials = shared.(aws.CredentialsProvider)
+	}
+
 	return cfg, nil
+}
+
+// sharedCredentials holds one credentials provider per credentialsKey for the life of the process. Callers create a
+// config for every upload or client; without it each one exchanges the IRSA web identity token again (an STS
+// AssumeRoleWithWebIdentity call, plus AssumeRole for role-based auth) instead of reusing cached credentials.
+// ponytail: never evicted, one entry per distinct region and role seen; add eviction if that set grows unbounded.
+var sharedCredentials sync.Map
+
+type credentialsKey struct {
+	webIdentityTokenFile, webIdentityRoleARN string
+	region, profile                          string
+	roleBasedAuth                            bool
+	iamRoleARN, externalID, roleSessionName  string
 }
 
 // configureHTTPClient creates an HTTP client with the configuration settings

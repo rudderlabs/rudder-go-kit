@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
@@ -74,4 +75,57 @@ func TestCreateAWSConfigWebIdentitySessionName(t *testing.T) {
 	require.Equal(t, stscreds.WebIdentityProviderName, creds.Source)
 	require.Equal(t, "30bK6N9S6Ca7C0SGITpgVsmRlIs", gotSessionName)
 	require.Equal(t, "arn:aws:iam::422074288268:role/data-plane-service-account", gotRoleARN)
+}
+
+// Configs created again and again, as callers do for every upload, must share credentials: one STS exchange per
+// distinct role, not one per config.
+func TestCreateAWSConfigSharesWebIdentityCredentials(t *testing.T) {
+	var webIdentityCalls, assumeRoleCalls atomic.Int32
+	sts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		action := r.Form.Get("Action")
+		if action == "AssumeRoleWithWebIdentity" {
+			webIdentityCalls.Add(1)
+		} else {
+			assumeRoleCalls.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte(`<` + action + `Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><` + action + `Result>
+<Credentials><AccessKeyId>ASIAKEY</AccessKeyId><SecretAccessKey>secret</SecretAccessKey><SessionToken>token</SessionToken>
+<Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></` + action + `Result></` + action + `Response>`))
+	}))
+	t.Cleanup(sts.Close)
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("irsa-jwt"), 0o600))
+	for k, v := range map[string]string{
+		"AWS_ROLE_ARN":                "arn:aws:iam::422074288268:role/data-plane-service-account",
+		"AWS_WEB_IDENTITY_TOKEN_FILE": tokenFile,
+		"AWS_ENDPOINT_URL_STS":        sts.URL,
+		"AWS_ACCESS_KEY_ID":           "",
+		"AWS_SECRET_ACCESS_KEY":       "",
+		"AWS_CONFIG_FILE":             filepath.Join(t.TempDir(), "none"),
+		"AWS_SHARED_CREDENTIALS_FILE": filepath.Join(t.TempDir(), "none"),
+	} {
+		t.Setenv(k, v)
+	}
+
+	retrieve := func(sc SessionConfig) {
+		cfg, err := CreateAWSConfig(t.Context(), &sc)
+		require.NoError(t, err)
+		_, err = cfg.Credentials.Retrieve(t.Context())
+		require.NoError(t, err)
+	}
+	role := SessionConfig{Region: "us-east-1", Service: "S3", RoleBasedAuth: true, IAMRoleARN: "arn:aws:iam::123456789012:role/customer", ExternalID: "workspace-1"}
+	for range 3 {
+		retrieve(SessionConfig{Region: "us-east-1", Service: "S3"})
+		retrieve(role)
+	}
+	require.EqualValues(t, 2, webIdentityCalls.Load(), "one web identity exchange for the default chain, one under the role")
+	require.EqualValues(t, 1, assumeRoleCalls.Load())
+
+	otherRole := role
+	otherRole.ExternalID = "workspace-2"
+	retrieve(otherRole)
+	require.EqualValues(t, 2, assumeRoleCalls.Load(), "a different external ID is a different role session")
 }
