@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -91,25 +93,34 @@ func TestCreateAWSConfigWebIdentitySessionName(t *testing.T) {
 type fakeSTS struct {
 	*httptest.Server
 	webIdentityCalls, assumeRoleCalls atomic.Int32
+	webIdentityExpired                atomic.Bool // web identity sessions are due for a refresh as soon as they are issued
 	mu                                sync.Mutex
 	sent                              []string
+	assumeRoleSources                 []string // access key ID that signed each AssumeRole call
 }
 
 func newFakeSTS(t *testing.T) *fakeSTS {
 	f := &fakeSTS{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
-		action, keyID := r.Form.Get("Action"), r.Form.Get("ExternalId")
+		action, keyID, expiration := r.Form.Get("Action"), r.Form.Get("ExternalId"), "2099-01-01T00:00:00Z"
 		if action == "AssumeRoleWithWebIdentity" {
 			f.webIdentityCalls.Add(1)
 			keyID = r.Form.Get("WebIdentityToken")
+			if f.webIdentityExpired.Load() {
+				expiration = time.Now().Add(time.Minute).UTC().Format(time.RFC3339) // inside sharedExpiryWindow
+			}
 		} else {
 			f.assumeRoleCalls.Add(1)
+			source, _, _ := strings.Cut(strings.TrimPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential="), "/")
+			f.mu.Lock()
+			f.assumeRoleSources = append(f.assumeRoleSources, source)
+			f.mu.Unlock()
 		}
 		w.Header().Set("Content-Type", "text/xml")
 		_, _ = w.Write([]byte(`<` + action + `Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><` + action + `Result>
 <Credentials><AccessKeyId>` + keyID + `</AccessKeyId><SecretAccessKey>secret</SecretAccessKey><SessionToken>token</SessionToken>
-<Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></` + action + `Result></` + action + `Response>`))
+<Expiration>` + expiration + `</Expiration></Credentials></` + action + `Result></` + action + `Response>`))
 	}))
 	t.Cleanup(f.Close)
 	return f
@@ -335,6 +346,41 @@ func TestCreateAWSConfigSharesWebIdentityCredentials(t *testing.T) {
 		require.EqualValues(t, 2, sts.assumeRoleCalls.Load(), "the role is assumed again with the identity of the token")
 		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain))
 		require.EqualValues(t, 2, sts.webIdentityCalls.Load(), "the new entry is shared")
+	})
+
+	t.Run("token restored while a role session is valid", func(t *testing.T) {
+		sts := newFakeSTS(t)
+		sts.webIdentityExpired.Store(true) // the IRSA provider reads the token again on every retrieve
+		irsaEnv(t, sts.URL)
+		tokenFile := os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE")
+		writeToken := func(token string) { require.NoError(t, os.WriteFile(tokenFile, []byte(token), 0o600)) }
+		sources := func() []string {
+			sts.mu.Lock()
+			defer sts.mu.Unlock()
+			return slices.Clone(sts.assumeRoleSources)
+		}
+
+		plainCfg, err := CreateAWSConfig(t.Context(), &plain)
+		require.NoError(t, err)
+		roleCfg, err := CreateAWSConfig(t.Context(), &role)
+		require.NoError(t, err)
+
+		// the role session is issued to the identity of another token, and stays valid
+		writeToken("OTHER-IDENTITY")
+		_, err = roleCfg.Credentials.Retrieve(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, []string{"OTHER-IDENTITY"}, sources())
+
+		// the first token is back, and the IRSA provider reads it for a config that already uses it
+		writeToken("IRSA")
+		creds, err := plainCfg.Credentials.Retrieve(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, "IRSA", creds.AccessKeyID)
+
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		require.Equal(t, []string{"OTHER-IDENTITY", "IRSA"}, sources(), "a new config does not get the role session of the other token")
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		require.Len(t, sources(), 2, "the new entry is shared")
 	})
 
 	t.Run("unreadable token", func(t *testing.T) {

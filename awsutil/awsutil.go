@@ -120,7 +120,7 @@ func hasStaticKeys(config *SessionConfig) bool {
 
 // webIdentityOptions changes the IRSA provider that the SDK default chain builds. Without a role or static keys
 // that chain is the identity of the config, and it assumes its role with RoleSessionName as the session name.
-// A provider that can be shared records the tokens it exchanges in token.
+// A provider that can be shared reads its token through token, which checks it.
 func webIdentityOptions(config *SessionConfig, token *exchangedToken) awsconfig.LoadOptionsFunc {
 	return awsconfig.WithWebIdentityRoleCredentialOptions(func(o *stscreds.WebIdentityRoleOptions) {
 		if !config.RoleBasedAuth && config.RoleSessionName != "" {
@@ -134,18 +134,20 @@ func webIdentityOptions(config *SessionConfig, token *exchangedToken) awsconfig.
 }
 
 // exchangedToken is the token retriever of an IRSA provider that can be shared. The provider reads the token file
-// again for every exchange, so the token it exchanges can differ from the one in the file when its config was
-// created. last is the token it read last, which decides if its credentials can be reused.
+// again for every exchange, so the token it exchanges can differ from key, the one in the file when its config was
+// created. Once it reads another token it is retired for good: credentials of that token can outlive a later read
+// (a role session is still valid when its source is refreshed), so the last token read does not tell what the
+// credentials are for. It is retired at the read, before STS answers.
 type exchangedToken struct {
-	file stscreds.IdentityTokenRetriever
-	last atomic.Pointer[[sha256.Size]byte]
+	file    stscreds.IdentityTokenRetriever
+	key     [sha256.Size]byte // set before the provider is shared
+	retired atomic.Bool
 }
 
 func (t *exchangedToken) GetIdentityToken() ([]byte, error) {
 	token, err := t.file.GetIdentityToken()
-	if err == nil {
-		sum := sha256.Sum256(token)
-		t.last.Store(&sum)
+	if err == nil && sha256.Sum256(token) != t.key {
+		t.retired.Store(true)
 	}
 	return token, err
 }
@@ -176,7 +178,7 @@ var (
 
 // credentialsKey is everything that decides which identity shared credentials are for and where their STS calls
 // go. Every new config computes it again, so a change to any of it (a new token, a new STS endpoint, FIPS turned
-// on) is not served from an older entry. The token is also checked against the one the entry exchanged, see
+// on) is not served from an older entry. The token is also checked against the ones the entry exchanged, see
 // getOrAddShared.
 type credentialsKey struct {
 	// IRSA identity, as the SDK default chain resolves it from the environment
@@ -216,11 +218,11 @@ func shareCredentials(config *SessionConfig) bool {
 // there is nothing to tell which identity the credentials would be for.
 func useSharedCredentials(ctx context.Context, cfg *aws.Config, httpClient *http.Client, config *SessionConfig, token *exchangedToken) error {
 	if aws.IsCredentialsProvider(cfg.Credentials, (*stscreds.WebIdentityRoleProvider)(nil)) {
-		p, err := sharedCredentialsFor(*cfg, config, token)
+		p, shared, err := sharedCredentialsFor(*cfg, config, token)
 		if err != nil {
 			return fmt.Errorf("awsutil: failed to create shared credentials: %w", err)
 		}
-		if p != nil {
+		if shared {
 			cfg.Credentials = p
 			return nil
 		}
@@ -239,10 +241,10 @@ func useSharedCredentials(ctx context.Context, cfg *aws.Config, httpClient *http
 // sharedCredentialsFor returns the process-wide credentials for config: the IRSA identity, or the role assumed
 // with it. cfg is the config loaded for this caller, and cfg.Credentials the IRSA provider the SDK built for it.
 // That provider is the one that is shared, so the token goes where the SDK sends it for any other config.
-// It returns nil if the token file cannot be read: such a config is not shared.
-func sharedCredentialsFor(cfg aws.Config, config *SessionConfig, exchanged *exchangedToken) (aws.CredentialsProvider, error) {
+// shared is false if the token file cannot be read: such a config is not shared.
+func sharedCredentialsFor(cfg aws.Config, config *SessionConfig, exchanged *exchangedToken) (p aws.CredentialsProvider, shared bool, err error) {
 	if config.RoleBasedAuth && config.ExternalID == "" {
-		return nil, errExternalIDRequired
+		return nil, false, errExternalIDRequired
 	}
 	irsa := sharedEntry{cfg.Credentials, exchanged}
 	cfg.HTTPClient = sharedHTTPClient
@@ -257,9 +259,10 @@ func sharedCredentialsFor(cfg aws.Config, config *SessionConfig, exchanged *exch
 	// A token that cannot be read is not an error here: the provider reports it when it retrieves credentials.
 	token, err := os.ReadFile(key.tokenFile)
 	if err != nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	key.token = sha256.Sum256(token)
+	exchanged.key = key.token
 	// The SDK builds its IRSA provider before it applies a global endpoint (AWS_ENDPOINT_URL), so the token only
 	// goes to an endpoint that is set for STS itself. Clients built from the loaded config also use the global one.
 	irsaCfg := cfg
@@ -276,24 +279,23 @@ func sharedCredentialsFor(cfg aws.Config, config *SessionConfig, exchanged *exch
 	defer sharedMu.Unlock()
 	irsa = getOrAddShared(key, func() sharedEntry { return irsa })
 	if !config.RoleBasedAuth {
-		return irsa.CredentialsProvider, nil
+		return irsa.CredentialsProvider, true, nil
 	}
 	cfg.Credentials = irsa.CredentialsProvider
 	return getOrAddShared(roleKey, func() sharedEntry {
 		role := newAssumeRoleProvider(sts.NewFromConfig(cfg), config)
 		return sharedEntry{aws.NewCredentialsCache(role, sharedExpiryWindow), irsa.token}
-	}).CredentialsProvider, nil
+	}).CredentialsProvider, true, nil
 }
 
 // getOrAddShared needs sharedMu. newEntry must not block: credentials are fetched on first use, not here.
 //
-// An entry is reused only if the token its IRSA provider last exchanged is the token of the key, or if it has not
-// exchanged one yet. Otherwise the file had another token at the exchange than the one this key was computed
-// from, so the entry can hold another identity. It is replaced; configs that already use it keep it.
+// An entry is reused only while its IRSA provider has read no other token than the one of the key. After that
+// the entry, or a role entry that has it as its source, can hold another identity. It is replaced; configs that
+// already use it keep it.
 func getOrAddShared(key credentialsKey, newEntry func() sharedEntry) sharedEntry {
 	if v, ok := sharedCredentials.Get(key); ok {
-		e := v.(sharedEntry)
-		if last := e.token.last.Load(); last == nil || *last == key.token {
+		if e := v.(sharedEntry); !e.token.retired.Load() {
 			return e
 		}
 	}
