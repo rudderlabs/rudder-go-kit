@@ -311,6 +311,56 @@ func TestCreateAWSConfigSharesWebIdentityCredentials(t *testing.T) {
 		require.EqualValues(t, 2, sts.assumeRoleCalls.Load(), "the role is assumed again with the new identity")
 	})
 
+	t.Run("token changed before the exchange", func(t *testing.T) {
+		sts := newFakeSTS(t)
+		irsaEnv(t, sts.URL)
+		tokenFile := os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE")
+		writeToken := func(token string) { require.NoError(t, os.WriteFile(tokenFile, []byte(token), 0o600)) }
+
+		// the configs are created with one token in the file and exchange another one
+		plainCfg, err := CreateAWSConfig(t.Context(), &plain)
+		require.NoError(t, err)
+		roleCfg, err := CreateAWSConfig(t.Context(), &role)
+		require.NoError(t, err)
+		writeToken("OTHER-IDENTITY")
+		creds, err := plainCfg.Credentials.Retrieve(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, "OTHER-IDENTITY", creds.AccessKeyID, "as without sharing: the SDK reads the token at the exchange")
+		_, err = roleCfg.Credentials.Retrieve(t.Context())
+		require.NoError(t, err)
+
+		writeToken("IRSA")
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain), "credentials of the other token are not reused")
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		require.EqualValues(t, 2, sts.assumeRoleCalls.Load(), "the role is assumed again with the identity of the token")
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain))
+		require.EqualValues(t, 2, sts.webIdentityCalls.Load(), "the new entry is shared")
+	})
+
+	t.Run("unreadable token", func(t *testing.T) {
+		sts := newFakeSTS(t)
+		irsaEnv(t, sts.URL)
+		tokenFile := os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE")
+		require.NoError(t, os.Remove(tokenFile))
+		shared := sharedCredentials.Len()
+
+		for _, sc := range []SessionConfig{plain, role} {
+			// created without a token, so not shared; the token is there at the exchange
+			cfg, err := CreateAWSConfig(t.Context(), &sc)
+			require.NoError(t, err)
+			require.Equal(t, shared, sharedCredentials.Len(), "a config without a readable token adds no shared credentials")
+			require.NoError(t, os.WriteFile(tokenFile, []byte("IRSA"), 0o600))
+			_, err = cfg.Credentials.Retrieve(t.Context())
+			require.NoError(t, err)
+			require.NoError(t, os.Remove(tokenFile))
+
+			cfg, err = CreateAWSConfig(t.Context(), &sc)
+			require.NoError(t, err)
+			_, err = cfg.Credentials.Retrieve(t.Context())
+			require.Error(t, err, "credentials of a config without a readable token are not shared")
+		}
+	})
+
 	t.Run("destinations out of use make room", func(t *testing.T) {
 		sts := newFakeSTS(t)
 		irsaEnv(t, sts.URL)
