@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	lru "github.com/hashicorp/golang-lru"
 	"github.com/stretchr/testify/assert"
@@ -57,7 +58,7 @@ func TestCreateAWSConfigWebIdentitySessionName(t *testing.T) {
 	t.Cleanup(sts.Close)
 
 	tokenFile := filepath.Join(t.TempDir(), "token")
-	require.NoError(t, os.WriteFile(tokenFile, []byte("irsa-jwt"), 0o600))
+	require.NoError(t, os.WriteFile(tokenFile, []byte("IRSA"), 0o600))
 	for k, v := range map[string]string{
 		"AWS_ROLE_ARN":                "arn:aws:iam::422074288268:role/data-plane-service-account",
 		"AWS_WEB_IDENTITY_TOKEN_FILE": tokenFile,
@@ -84,23 +85,26 @@ func TestCreateAWSConfigWebIdentitySessionName(t *testing.T) {
 
 // Configs created again and again, as callers do for every upload, must share credentials: one STS exchange per
 // distinct role, not one per config. Configs that differ in role, external ID, static keys or FreshCredentials must not.
-// fakeSTS counts the calls per STS action and returns credentials whose access key ID is "IRSA" for a web identity
-// exchange and the external ID for an assumed role.
+// fakeSTS counts the calls per STS action and returns credentials whose access key ID is the token for a web
+// identity exchange and the external ID for an assumed role. It is a server, and also a transport that answers for
+// any host and records which host each action was sent to.
 type fakeSTS struct {
 	*httptest.Server
 	webIdentityCalls, assumeRoleCalls atomic.Int32
+	mu                                sync.Mutex
+	sent                              []string
 }
 
 func newFakeSTS(t *testing.T) *fakeSTS {
 	f := &fakeSTS{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
-		action, keyID := r.Form.Get("Action"), "IRSA"
+		action, keyID := r.Form.Get("Action"), r.Form.Get("ExternalId")
 		if action == "AssumeRoleWithWebIdentity" {
 			f.webIdentityCalls.Add(1)
+			keyID = r.Form.Get("WebIdentityToken")
 		} else {
 			f.assumeRoleCalls.Add(1)
-			keyID = r.Form.Get("ExternalId")
 		}
 		w.Header().Set("Content-Type", "text/xml")
 		_, _ = w.Write([]byte(`<` + action + `Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><` + action + `Result>
@@ -111,11 +115,20 @@ func newFakeSTS(t *testing.T) *fakeSTS {
 	return f
 }
 
+func (f *fakeSTS) RoundTrip(r *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	f.Config.Handler.ServeHTTP(rec, r)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, r.Form.Get("Action")+" to "+r.URL.Host)
+	return rec.Result(), nil
+}
+
 // irsaEnv sets the environment of an EKS pod with IRSA, with STS at stsURL, and returns the AWS config file path.
 func irsaEnv(t *testing.T, stsURL string) (configFile string) {
 	dir := t.TempDir()
 	tokenFile, configFile := filepath.Join(dir, "token"), filepath.Join(dir, "config")
-	require.NoError(t, os.WriteFile(tokenFile, []byte("irsa-jwt"), 0o600))
+	require.NoError(t, os.WriteFile(tokenFile, []byte("IRSA"), 0o600))
 	for k, v := range map[string]string{
 		"AWS_ROLE_ARN":                "arn:aws:iam::422074288268:role/data-plane-service-account",
 		"AWS_WEB_IDENTITY_TOKEN_FILE": tokenFile,
@@ -225,7 +238,7 @@ func TestCreateAWSConfigSharesWebIdentityCredentials(t *testing.T) {
 		configFile := irsaEnv(t, "")
 		require.NoError(t, os.Unsetenv("AWS_ENDPOINT_URL_STS")) // the endpoint comes from the mounted config file
 		endpoint := func(url string) {
-			require.NoError(t, os.WriteFile(configFile, []byte("[default]\nendpoint_url = "+url+"\n"), 0o600))
+			require.NoError(t, os.WriteFile(configFile, []byte("[default]\nservices = s\n[services s]\nsts =\n  endpoint_url = "+url+"\n"), 0o600))
 		}
 
 		endpoint(retired.URL)
@@ -242,6 +255,60 @@ func TestCreateAWSConfigSharesWebIdentityCredentials(t *testing.T) {
 		t.Setenv("AWS_ROLE_SESSION_NAME", "renamed")
 		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain))
 		require.EqualValues(t, 2, current.webIdentityCalls.Load(), "a new session name is a new session")
+	})
+
+	// A global endpoint (AWS_ENDPOINT_URL or endpoint_url, e.g. a storage proxy) is not an STS endpoint. The SDK
+	// does not send the pod's token there, and neither may the shared credentials.
+	t.Run("token goes where the SDK sends it", func(t *testing.T) {
+		shared, sdk := newFakeSTS(t), newFakeSTS(t)
+		configFile := irsaEnv(t, "")
+		require.NoError(t, os.Unsetenv("AWS_ENDPOINT_URL_STS"))
+		saved := sharedHTTPClient
+		t.Cleanup(func() { sharedHTTPClient = saved })
+		sharedHTTPClient = &http.Client{Transport: shared}
+		config := func(extra string) {
+			require.NoError(t, os.WriteFile(configFile, []byte("[default]\nendpoint_url = http://storage-proxy.internal\n"+extra), 0o600))
+		}
+		sdkSends := func() string { // what a provider the SDK builds for a config of its own does
+			cfg, err := awsconfig.LoadDefaultConfig(t.Context(), awsconfig.WithRegion("us-east-1"), awsconfig.WithHTTPClient(&http.Client{Transport: sdk}))
+			require.NoError(t, err)
+			_, err = cfg.Credentials.Retrieve(t.Context())
+			require.NoError(t, err)
+			return sdk.sent[len(sdk.sent)-1]
+		}
+
+		// set for STS itself: the token goes there
+		config("services = s\n[services s]\nsts =\n  endpoint_url = http://storage-proxy.internal\n")
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain))
+		require.Equal(t, "AssumeRoleWithWebIdentity to storage-proxy.internal", sdkSends())
+		require.Equal(t, []string{sdkSends()}, shared.sent)
+
+		// only the global endpoint is left
+		config("")
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain))
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		require.Equal(t, "AssumeRoleWithWebIdentity to sts.us-east-1.amazonaws.com", sdkSends())
+		require.Equal(t, []string{sdkSends(), "AssumeRole to storage-proxy.internal"}, shared.sent[1:],
+			"the token goes to STS; the role is assumed at the global endpoint, as without sharing")
+
+		config("use_fips_endpoint = true\n")
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain))
+		require.Equal(t, "AssumeRoleWithWebIdentity to sts-fips.us-east-1.amazonaws.com", sdkSends())
+		require.Equal(t, sdkSends(), shared.sent[len(shared.sent)-1], "a config made after FIPS was turned on uses FIPS")
+	})
+
+	// Only the token file path is known up front. If the file gets a token for another identity, a new config
+	// must not get the session of the old one.
+	t.Run("changed token", func(t *testing.T) {
+		sts := newFakeSTS(t)
+		irsaEnv(t, sts.URL)
+
+		require.Equal(t, "IRSA", retrieveAccessKeyID(t, plain))
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		require.NoError(t, os.WriteFile(os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE"), []byte("OTHER-IDENTITY"), 0o600))
+		require.Equal(t, "OTHER-IDENTITY", retrieveAccessKeyID(t, plain))
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		require.EqualValues(t, 2, sts.assumeRoleCalls.Load(), "the role is assumed again with the new identity")
 	})
 
 	t.Run("destinations out of use make room", func(t *testing.T) {
