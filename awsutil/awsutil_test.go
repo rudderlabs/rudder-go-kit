@@ -23,6 +23,9 @@ import (
 
 func TestGetRegionFromBucket(t *testing.T) {
 	envBucket := os.Getenv("AWS_BUCKET_NAME")
+	if envBucket == "" {
+		t.Skip("AWS_BUCKET_NAME not set")
+	}
 	region, err := GetRegionFromBucket(context.Background(), envBucket, "us-east-1")
 	require.NoError(t, err)
 	require.Equal(t, "us-east-1", region)

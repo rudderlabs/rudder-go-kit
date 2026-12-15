@@ -6,19 +6,21 @@ on:
       - main
       - "release/*"
   pull_request:
+  merge_group:
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  unit:
-    name: unit
+  unit-ecr:
+    name: unit (ECR mirror)
+    if: github.event_name != 'pull_request' || (github.event.pull_request.user.login != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
-      id-token: write # allows the JWT to be requested from GitHub's OIDC provider
-      contents: read # This is required for actions/checkout
+      id-token: write # aws-actions/configure-aws-credentials (OIDC for ECR pull-through cache)
+      contents: read # actions/checkout
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -36,6 +38,8 @@ jobs:
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
@@ -54,12 +58,62 @@ jobs:
           DOCKERHUB_REGISTRY_MIRROR_USERNAME: ${{ steps.login-ecr.outputs.docker_username_422074288268_dkr_ecr_us_east_1_amazonaws_com }}
           DOCKERHUB_REGISTRY_MIRROR_PASSWORD: ${{ steps.login-ecr.outputs.docker_password_422074288268_dkr_ecr_us_east_1_amazonaws_com }}
         run: make test exclude="(kafkaclient|testhelper)"
+
+  unit-dependabot:
+    name: unit (no ECR)
+    if: github.event_name == 'pull_request' && (github.event.pull_request.user.login == 'dependabot[bot]' || github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # actions/checkout
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+      - run: go version
+      - run: go mod download
+      - name: Run tests
+        run: make test exclude="(kafkaclient|testhelper)"
+
+  unit:
+    name: unit
+    needs: [unit-ecr, unit-dependabot]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify unit test leg succeeded
+        env:
+          ECR_RESULT: ${{ needs.unit-ecr.result }}
+          DEPENDABOT_RESULT: ${{ needs.unit-dependabot.result }}
+        run: |
+          if [[ "$ECR_RESULT" == "failure" || "$ECR_RESULT" == "cancelled" || "$DEPENDABOT_RESULT" == "failure" || "$DEPENDABOT_RESULT" == "cancelled" ]]; then
+            echo "Unit tests failed (unit-ecr=$ECR_RESULT, unit-dependabot=$DEPENDABOT_RESULT)"
+            exit 1
+          fi
+          if [[ "$ECR_RESULT" != "success" && "$DEPENDABOT_RESULT" != "success" ]]; then
+            echo "Neither unit test leg succeeded (unit-ecr=$ECR_RESULT, unit-dependabot=$DEPENDABOT_RESULT)"
+            exit 1
+          fi
+
   test-package:
     name: Test package
+    if: github.event_name != 'pull_request' || (github.event.pull_request.user.login != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
-      id-token: write # allows the JWT to be requested from GitHub's OIDC provider
-      contents: read # This is required for actions/checkout
+      id-token: write # aws-actions/configure-aws-credentials (OIDC for ECR pull-through cache)
+      contents: read # actions/checkout
     strategy:
       fail-fast: false
       matrix:
@@ -87,6 +141,8 @@ jobs:
           sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
           sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
@@ -109,4 +165,39 @@ jobs:
           DOCKERHUB_REGISTRY_MIRROR: 422074288268.dkr.ecr.us-east-1.amazonaws.com/docker-hub
           DOCKERHUB_REGISTRY_MIRROR_USERNAME: ${{ steps.login-ecr.outputs.docker_username_422074288268_dkr_ecr_us_east_1_amazonaws_com }}
           DOCKERHUB_REGISTRY_MIRROR_PASSWORD: ${{ steps.login-ecr.outputs.docker_password_422074288268_dkr_ecr_us_east_1_amazonaws_com }}
-        run: make test exclude="${{ matrix.exclude }}" package=${{ matrix.package }}
+        run: make test package="${{ matrix.package }}"
+
+  test-package-dependabot:
+    name: Test package (no ECR)
+    if: github.event_name == 'pull_request' && (github.event.pull_request.user.login == 'dependabot[bot]' || github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # actions/checkout
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - kafkaclient
+          - testhelper
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Disable IPv6
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+      - run: go version
+      - run: go mod download
+      - name: Test package [ ${{ matrix.package }} ]
+        run: make test package="${{ matrix.package }}"
