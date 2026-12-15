@@ -293,7 +293,9 @@ func (ms *Store) Spans() ([]tracemodel.Span, error) {
 	jsonData = strings.ReplaceAll(jsonData, "}\n{", "},{")
 
 	var spans []tracemodel.Span
-	err := json.Unmarshal([]byte(jsonData), &spans)
+	dec := json.NewDecoder(strings.NewReader(jsonData))
+	dec.UseNumber()
+	err := dec.Decode(&spans)
 
 	return spans, err
 }

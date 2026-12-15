@@ -2,6 +2,8 @@ package stats
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -204,14 +206,24 @@ func TestAsyncTracePropagation(t *testing.T) {
 }
 
 func TestTracingBackendDownIsNotBlocking(t *testing.T) {
+	// Keep the export timeout longer than the 500ms span.End deadline so a
+	// synchronous exporter would still fail the test, while bounding Stop cleanup.
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "1000")
+	// Keep a deterministic 503 server alive until after stats.Stop() completes
+	// (t.Cleanup runs LIFO) so the retry path cannot race on a released port.
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(backend.Close)
+
 	c := config.New()
 	c.Set("INSTANCE_ID", t.Name())
 	c.Set("OpenTelemetry.enabled", true)
 	c.Set("RuntimeStats.enabled", false)
-	// Use a non-existent endpoint to simulate backend being down
-	c.Set("OpenTelemetry.traces.endpoint", "localhost:19999")
+	c.Set("OpenTelemetry.traces.endpoint", backend.Listener.Addr().String())
 	c.Set("OpenTelemetry.traces.samplingRate", 1.0)
-	c.Set("OpenTelemetry.traces.withSyncer", true)
+	// Use the default asynchronous batch processor (withSyncer=false); a synchronous
+	// processor blocks span.End() while OTLP/HTTP retries transient failures.
 	c.Set("OpenTelemetry.traces.withOTLPHTTP", true)
 	stats := NewStats(c, logger.NewFactory(c), metric.NewManager(), WithServiceName(t.Name()))
 	t.Cleanup(stats.Stop)
