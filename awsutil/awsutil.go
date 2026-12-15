@@ -2,11 +2,15 @@ package awsutil
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -16,6 +20,7 @@ import (
 	s3manager "github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	lru "github.com/hashicorp/golang-lru"
 	"github.com/mitchellh/mapstructure"
 )
 
@@ -35,6 +40,9 @@ type SessionConfig struct {
 	Timeout             *time.Duration `mapstructure:"timeout"`
 	SharedConfigProfile string         `mapstructure:"sharedConfigProfile"`
 	MaxIdleConnsPerHost int            `mapstructure:"maxIdleConnsPerHost"`
+	// FreshCredentials skips the process-wide shared credentials, for callers that hand credentials to another
+	// system (e.g. a warehouse COPY) and need their full lifetime. Set in code only, never from destination config.
+	FreshCredentials bool `mapstructure:"-"`
 }
 
 // CreateAWSConfig creates an AWS config using the provided SessionConfig.
@@ -54,13 +62,16 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 	}
 
 	httpClient := configureHTTPClient(config)
-	// Handle credentials - either role-based or static
-	if config.RoleBasedAuth {
+	share := shareCredentials(config)
+	// Handle credentials - shared, role-based or static
+	switch {
+	case share: // decided once the config is loaded, see useSharedCredentials
+	case config.RoleBasedAuth:
 		awsCredentials, err = createV2CredentialsForRole(ctx, httpClient, config)
 		if err != nil {
 			return zero, fmt.Errorf("awsutil: failed to create credentials for role: %w", err)
 		}
-	} else if config.AccessKeyID != "" && config.AccessKey != "" {
+	case hasStaticKeys(config):
 		awsCredentials = credentials.NewStaticCredentialsProvider(config.AccessKeyID, config.AccessKey, config.SessionToken)
 	}
 
@@ -71,13 +82,17 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 		awsconfig.WithCredentialsProvider(awsCredentials),
 	}
 
-	// Without a role or static keys the SDK default credential chain is used; on EKS that is IRSA web
-	// identity, which then assumes its role with RoleSessionName as the session name.
-	if !config.RoleBasedAuth && config.RoleSessionName != "" {
-		optFuncs = append(optFuncs, awsconfig.WithWebIdentityRoleCredentialOptions(func(o *stscreds.WebIdentityRoleOptions) {
-			o.RoleSessionName = config.RoleSessionName
-		}))
+	var token *exchangedToken
+	if share {
+		// The SDK builds the IRSA provider while it loads the config, with the HTTP client of that config. So that
+		// provider can be shared, it gets sharedHTTPClient; the caller's client is set again after the load.
+		token = &exchangedToken{}
+		optFuncs = append(optFuncs,
+			awsconfig.WithHTTPClient(sharedHTTPClient),
+			awsconfig.WithCredentialsCacheOptions(sharedExpiryWindow),
+		)
 	}
+	optFuncs = append(optFuncs, webIdentityOptions(config, token))
 
 	// Add shared config profile if specified
 	if config.SharedConfigProfile != "" {
@@ -89,8 +104,204 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 	if err != nil {
 		return zero, fmt.Errorf("awsutil: failed to load AWS config: %w", err)
 	}
+	if share {
+		cfg.HTTPClient = httpClient
+		if err := useSharedCredentials(ctx, &cfg, httpClient, config, token); err != nil {
+			return zero, err
+		}
+	}
 
 	return cfg, nil
+}
+
+func hasStaticKeys(config *SessionConfig) bool {
+	return config.AccessKeyID != "" && config.AccessKey != ""
+}
+
+// webIdentityOptions changes the IRSA provider that the SDK default chain builds. Without a role or static keys
+// that chain is the identity of the config, and it assumes its role with RoleSessionName as the session name.
+// A provider that can be shared reads its token through token, which checks it.
+func webIdentityOptions(config *SessionConfig, token *exchangedToken) awsconfig.LoadOptionsFunc {
+	return awsconfig.WithWebIdentityRoleCredentialOptions(func(o *stscreds.WebIdentityRoleOptions) {
+		if !config.RoleBasedAuth && config.RoleSessionName != "" {
+			o.RoleSessionName = config.RoleSessionName
+		}
+		// The SDK also calls this before the options have a retriever, to validate them.
+		if token != nil && o.TokenRetriever != nil && o.TokenRetriever != stscreds.IdentityTokenRetriever(token) {
+			token.file, o.TokenRetriever = o.TokenRetriever, token
+		}
+	})
+}
+
+// exchangedToken is the token retriever of an IRSA provider that can be shared. The provider reads the token file
+// again for every exchange, so the token it exchanges can differ from key, the one in the file when its config was
+// created. Once it reads another token it is retired for good: credentials of that token can outlive a later read
+// (a role session is still valid when its source is refreshed), so the last token read does not tell what the
+// credentials are for. It is retired at the read, before STS answers.
+type exchangedToken struct {
+	file    stscreds.IdentityTokenRetriever
+	key     [sha256.Size]byte // set before the provider is shared
+	retired atomic.Bool
+}
+
+func (t *exchangedToken) GetIdentityToken() ([]byte, error) {
+	token, err := t.file.GetIdentityToken()
+	if err == nil && sha256.Sum256(token) != t.key {
+		t.retired.Store(true)
+	}
+	return token, err
+}
+
+// sharedEntry is credentials in sharedCredentials and the token retriever of the IRSA provider they come from.
+type sharedEntry struct {
+	aws.CredentialsProvider
+	token *exchangedToken
+}
+
+// Shared credentials: callers create a config for every upload or client. Without sharing, each config exchanges
+// the IRSA web identity token again (an STS AssumeRoleWithWebIdentity call, plus AssumeRole for role-based auth)
+// instead of reusing cached credentials.
+const maxSharedCredentials = 10_000
+
+// sharedExpiryWindow refreshes shared credentials 5m before they expire, so a request is never signed with
+// credentials that expire while it runs. AssumeRole credentials last 15m, so it must stay well below that.
+func sharedExpiryWindow(o *aws.CredentialsCacheOptions) { o.ExpiryWindow = 5 * time.Minute }
+
+var (
+	sharedMu sync.Mutex
+	// sharedCredentials is least recently used, so destinations that are no longer in use make room for new ones.
+	sharedCredentials, _ = lru.New(maxSharedCredentials)
+	// sharedHTTPClient is used for the STS calls of shared credentials, so no caller's Timeout or transport,
+	// which can come from destination config, decides how every other caller's credentials refresh.
+	sharedHTTPClient = &http.Client{Timeout: time.Minute}
+)
+
+// credentialsKey is everything that decides which identity shared credentials are for and where their STS calls
+// go. Every new config computes it again, so a change to any of it (a new token, a new STS endpoint, FIPS turned
+// on) is not served from an older entry. The token is also checked against the ones the entry exchanged, see
+// getOrAddShared.
+type credentialsKey struct {
+	// IRSA identity, as the SDK default chain resolves it from the environment
+	tokenFile, roleARN, sessionName string
+	token                           [sha256.Size]byte // of the token file: a new token can be a new identity
+	irsaSTS                         stsRouting
+	// role assumed with that identity, for role-based auth
+	roleBasedAuth                                    bool
+	iamRoleARN, externalID, roleSessionName, service string
+	roleSTS                                          stsRouting
+}
+
+// stsRouting is where an STS client built from a config sends its requests.
+type stsRouting struct {
+	region, baseEndpoint string
+	fips                 aws.FIPSEndpointState
+	dualStack            aws.DualStackEndpointState
+}
+
+func stsRoutingOf(cfg aws.Config) stsRouting {
+	o := sts.NewFromConfig(cfg).Options()
+	return stsRouting{o.Region, aws.ToString(o.BaseEndpoint), o.EndpointOptions.UseFIPSEndpoint, o.EndpointOptions.UseDualStackEndpoint}
+}
+
+// shareCredentials is true when the config uses the SDK default chain, directly or as the source of a role, and
+// the environment has an IRSA token file. A named profile is excluded: the SDK prefers it to IRSA.
+func shareCredentials(config *SessionConfig) bool {
+	return !config.FreshCredentials &&
+		config.SharedConfigProfile == "" &&
+		os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != "" &&
+		(config.RoleBasedAuth || !hasStaticKeys(config))
+}
+
+// useSharedCredentials replaces cfg.Credentials, the SDK default chain, with shared credentials if that chain
+// resolved to IRSA. Any other source (e.g. access keys in the environment, which the SDK prefers to IRSA) is used
+// as before, so every new config reads it again. So is IRSA if the token file cannot be read: without the token
+// there is nothing to tell which identity the credentials would be for.
+func useSharedCredentials(ctx context.Context, cfg *aws.Config, httpClient *http.Client, config *SessionConfig, token *exchangedToken) error {
+	if aws.IsCredentialsProvider(cfg.Credentials, (*stscreds.WebIdentityRoleProvider)(nil)) {
+		p, shared, err := sharedCredentialsFor(*cfg, config, token)
+		if err != nil {
+			return fmt.Errorf("awsutil: failed to create shared credentials: %w", err)
+		}
+		if shared {
+			cfg.Credentials = p
+			return nil
+		}
+		// Not shared: cfg.Credentials is the IRSA provider the SDK built for this config alone.
+	}
+	if config.RoleBasedAuth {
+		p, err := createV2CredentialsForRole(ctx, httpClient, config)
+		if err != nil {
+			return fmt.Errorf("awsutil: failed to create credentials for role: %w", err)
+		}
+		cfg.Credentials = aws.NewCredentialsCache(p)
+	}
+	return nil
+}
+
+// sharedCredentialsFor returns the process-wide credentials for config: the IRSA identity, or the role assumed
+// with it. cfg is the config loaded for this caller, and cfg.Credentials the IRSA provider the SDK built for it.
+// That provider is the one that is shared, so the token goes where the SDK sends it for any other config.
+// shared is false if the token file cannot be read: such a config is not shared.
+func sharedCredentialsFor(cfg aws.Config, config *SessionConfig, exchanged *exchangedToken) (p aws.CredentialsProvider, shared bool, err error) {
+	if config.RoleBasedAuth && config.ExternalID == "" {
+		return nil, false, errExternalIDRequired
+	}
+	irsa := sharedEntry{cfg.Credentials, exchanged}
+	cfg.HTTPClient = sharedHTTPClient
+	key := credentialsKey{
+		tokenFile:   os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE"),
+		roleARN:     os.Getenv("AWS_ROLE_ARN"),
+		sessionName: os.Getenv("AWS_ROLE_SESSION_NAME"),
+	}
+	if !config.RoleBasedAuth && config.RoleSessionName != "" {
+		key.sessionName = config.RoleSessionName
+	}
+	// A token that cannot be read is not an error here: the provider reports it when it retrieves credentials.
+	token, err := os.ReadFile(key.tokenFile)
+	if err != nil {
+		return nil, false, nil
+	}
+	key.token = sha256.Sum256(token)
+	exchanged.key = key.token
+	// The SDK builds its IRSA provider before it applies a global endpoint (AWS_ENDPOINT_URL), so the token only
+	// goes to an endpoint that is set for STS itself. Clients built from the loaded config also use the global one.
+	irsaCfg := cfg
+	irsaCfg.BaseEndpoint = nil
+	key.irsaSTS = stsRoutingOf(irsaCfg)
+	roleKey := key
+	if config.RoleBasedAuth {
+		roleKey.roleBasedAuth, roleKey.iamRoleARN, roleKey.externalID = true, config.IAMRoleARN, config.ExternalID
+		roleKey.roleSessionName, roleKey.service = config.RoleSessionName, config.Service
+		roleKey.roleSTS = stsRoutingOf(cfg)
+	}
+
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	irsa = getOrAddShared(key, func() sharedEntry { return irsa })
+	if !config.RoleBasedAuth {
+		return irsa.CredentialsProvider, true, nil
+	}
+	cfg.Credentials = irsa.CredentialsProvider
+	return getOrAddShared(roleKey, func() sharedEntry {
+		role := newAssumeRoleProvider(sts.NewFromConfig(cfg), config)
+		return sharedEntry{aws.NewCredentialsCache(role, sharedExpiryWindow), irsa.token}
+	}).CredentialsProvider, true, nil
+}
+
+// getOrAddShared needs sharedMu. newEntry must not block: credentials are fetched on first use, not here.
+//
+// An entry is reused only while its IRSA provider has read no other token than the one of the key. After that
+// the entry, or a role entry that has it as its source, can hold another identity. It is replaced; configs that
+// already use it keep it.
+func getOrAddShared(key credentialsKey, newEntry func() sharedEntry) sharedEntry {
+	if v, ok := sharedCredentials.Get(key); ok {
+		if e := v.(sharedEntry); !e.token.retired.Load() {
+			return e
+		}
+	}
+	e := newEntry()
+	sharedCredentials.Add(key, e)
+	return e
 }
 
 // configureHTTPClient creates an HTTP client with the configuration settings
@@ -136,7 +347,7 @@ func configureHTTPClient(config *SessionConfig) *http.Client {
 // This is the v2 equivalent of createCredentialsForRole in v1.
 func createV2CredentialsForRole(ctx context.Context, httpClient *http.Client, config *SessionConfig) (aws.CredentialsProvider, error) {
 	if config.ExternalID == "" {
-		return nil, errors.New("awsutil: externalID is required for IAM role")
+		return nil, errExternalIDRequired
 	}
 
 	// Create base config for STS operations
@@ -151,17 +362,17 @@ func createV2CredentialsForRole(ctx context.Context, httpClient *http.Client, co
 		return nil, fmt.Errorf("awsutil: failed to load default config for role: %w", err)
 	}
 
-	// Create STS client for assuming role
-	client := sts.NewFromConfig(cfg)
+	return newAssumeRoleProvider(sts.NewFromConfig(cfg), config), nil
+}
 
-	// Create role options
-	roleOptions := func(o *stscreds.AssumeRoleOptions) {
+var errExternalIDRequired = errors.New("awsutil: externalID is required for IAM role")
+
+// newAssumeRoleProvider assumes config's IAM role with client, whose credentials are the source identity.
+func newAssumeRoleProvider(client *sts.Client, config *SessionConfig) aws.CredentialsProvider {
+	return stscreds.NewAssumeRoleProvider(client, config.IAMRoleARN, func(o *stscreds.AssumeRoleOptions) {
 		o.ExternalID = aws.String(config.ExternalID)
 		o.RoleSessionName = roleSessionName(config)
-	}
-
-	// Return role credentials provider
-	return stscreds.NewAssumeRoleProvider(client, config.IAMRoleARN, roleOptions), nil
+	})
 }
 
 // roleSessionName is config.RoleSessionName when set, else the per-service default.
