@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.90.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.89.0...v0.90.0) (2026-12-15)
+
+
+### Features
+
+* **logger:** add memlogger, an in-memory test logger ([#1325](https://github.com/rudderlabs/rudder-go-kit/issues/1325)) ([26211e9](https://github.com/rudderlabs/rudder-go-kit/commit/26211e92819d7741fe3f28e13c279f44e978f1da))
+
+
+### Bug Fixes
+
+* share IRSA credentials across awsutil configs ([#1332](https://github.com/rudderlabs/rudder-go-kit/issues/1332)) ([cdf51e1](https://github.com/rudderlabs/rudder-go-kit/commit/cdf51e18c9c0a0a659411e876475c7402fb9dae3))
+
+
+### Miscellaneous
+
+* **ci:** remove pr-description-enforcer workflow ([#1331](https://github.com/rudderlabs/rudder-go-kit/issues/1331)) ([c6c4b93](https://github.com/rudderlabs/rudder-go-kit/commit/c6c4b93a466b336c236ba491741d82097799b326))
+
 ## [0.89.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.88.0...v0.89.0) (2026-12-11)
 
 
