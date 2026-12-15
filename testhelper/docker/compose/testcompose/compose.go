@@ -1,4 +1,7 @@
 // Package testcompose wraps compose for tests, reporting failures and registering cleanup.
+//
+// This package is planned for deprecation. New tests should start their
+// containers with testhelper/docker/resource, which this module already offers.
 package testcompose
 
 import (

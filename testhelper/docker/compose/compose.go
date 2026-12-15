@@ -1,4 +1,7 @@
 // Package compose runs Docker Compose projects and exposes service details to tests.
+//
+// This package is planned for deprecation. New tests should start their
+// containers with testhelper/docker/resource, which this module already offers.
 package compose
 
 import (
@@ -14,7 +17,8 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/testhelper/rand"
 )
 
-const maxScannerTokenSize = 1024 * 1024
+// Allow lines up to 1 MiB plus a trailing CRLF; bufio.Scanner counts the delimiter against the limit.
+const maxScannerTokenSize = 1<<20 + 2
 
 type Compose struct {
 	file  File
@@ -104,6 +108,9 @@ func (c *Compose) Port(service string, port int) (int, error) {
 	if !ok {
 		return 0, fmt.Errorf("port %d is not published", port)
 	}
+	if p == 0 {
+		return 0, fmt.Errorf("service %q port %d is not published", service, port)
+	}
 
 	return p, nil
 }
@@ -145,20 +152,34 @@ func (c *Compose) Env(service, name string) (string, error) {
 }
 
 func (c *Compose) extractServiceInfo(ctx context.Context) error {
-	psInfo, err := c.ps(ctx)
+	return c.loadServiceInfo(ctx, c.ps, c.config)
+}
+
+func (c *Compose) loadServiceInfo(
+	ctx context.Context,
+	psFn func(context.Context) ([]containerInfo, error),
+	configFn func(context.Context, ...string) ([]containerConfig, error),
+) error {
+	psInfo, err := psFn(ctx)
 	if err != nil {
 		return err
 	}
 
 	c.populateContainers(psInfo)
+	if len(psInfo) == 0 {
+		clear(c.env)
+		return fmt.Errorf("project %q has no running container", c.name)
+	}
 
 	ids := make([]string, len(psInfo))
 	for i, info := range psInfo {
 		ids[i] = info.ID
 	}
 
-	configs, err := c.config(ctx, ids...)
+	configs, err := configFn(ctx, ids...)
 	if err != nil {
+		// Clear env from any earlier Start; names and ports already reflect the new containers.
+		c.env = make(map[string]map[string]string)
 		return err
 	}
 
@@ -176,6 +197,8 @@ func (c *Compose) populateContainers(psInfo []containerInfo) {
 
 func (c *Compose) populateServiceInfo(psInfo []containerInfo, configs []containerConfig) error {
 	if len(configs) != len(psInfo) {
+		// Clear env so a mismatched inspect result cannot expose stale values.
+		c.env = make(map[string]map[string]string)
 		return fmt.Errorf("container config count mismatch: got %d, want %d", len(configs), len(psInfo))
 	}
 
@@ -277,9 +300,17 @@ func parseJSONLines[T any](data []byte) ([]T, error) {
 	// Raise the default 64 KiB limit because container inspect/ps JSON lines can exceed it.
 	scanner.Buffer(make([]byte, bufio.MaxScanTokenSize), maxScannerTokenSize)
 	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) > 1<<20 {
+			return nil, fmt.Errorf("scan: %w", bufio.ErrTooLong)
+		}
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+
 		var item T
-		if err := json.Unmarshal(scanner.Bytes(), &item); err != nil {
-			return nil, fmt.Errorf("unmarshal: %s, err: %w", scanner.Text(), err)
+		if err := json.Unmarshal(line, &item); err != nil {
+			return nil, fmt.Errorf("unmarshal: %s, err: %w", string(line), err)
 		}
 		items = append(items, item)
 	}
