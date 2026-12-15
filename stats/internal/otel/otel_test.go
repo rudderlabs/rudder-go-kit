@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/rudderlabs/rudder-go-kit/httputil"
 	statsTest "github.com/rudderlabs/rudder-go-kit/stats/testhelper"
@@ -599,4 +600,63 @@ type histogram struct {
 	sum     float64
 	buckets []*promClient.Bucket
 	labels  []*promClient.LabelPair
+}
+
+func TestMeterProviderCardinalityLimit(t *testing.T) {
+	ctx := context.Background()
+	res, err := NewResource("TestCardinality", "v1.0.0")
+	require.NoError(t, err)
+
+	collect := func(t *testing.T, count int, mpOpts ...MeterProviderOption) (int, bool) {
+		t.Helper()
+
+		var c config
+		WithMeterProvider(mpOpts...)(&c)
+		reader := sdkmetric.NewManualReader()
+		var m Manager
+		mp := sdkmetric.NewMeterProvider(m.getMeterProviderOptions(c, res, reader)...)
+		t.Cleanup(func() { require.NoError(t, mp.Shutdown(ctx)) })
+
+		counter, err := mp.Meter("test").Int64Counter("card_test_counter")
+		require.NoError(t, err)
+		for i := range count {
+			counter.Add(ctx, 1, metric.WithAttributes(attribute.Int("id", i)))
+		}
+
+		var rm metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(ctx, &rm))
+
+		var (
+			points      int
+			hasOverflow bool
+		)
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name != "card_test_counter" {
+					continue
+				}
+				sum, ok := m.Data.(metricdata.Sum[int64])
+				require.True(t, ok)
+				points = len(sum.DataPoints)
+				for _, dp := range sum.DataPoints {
+					if v, exists := dp.Attributes.Value("otel.metric.overflow"); exists && v.AsBool() {
+						hasOverflow = true
+					}
+				}
+			}
+		}
+		return points, hasOverflow
+	}
+
+	t.Run("positive limit caps series and sets overflow attribute", func(t *testing.T) {
+		points, hasOverflow := collect(t, 8, WithCardinalityLimit(5))
+		require.Equal(t, 5, points)
+		require.True(t, hasOverflow)
+	})
+
+	t.Run("zero disables cardinality cap", func(t *testing.T) {
+		points, hasOverflow := collect(t, 2005, WithCardinalityLimit(0))
+		require.Equal(t, 2005, points)
+		require.False(t, hasOverflow)
+	})
 }

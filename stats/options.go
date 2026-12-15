@@ -19,6 +19,7 @@ type statsConfig struct {
 	histogramBuckets        map[string][]float64
 	prometheusRegisterer    prometheus.Registerer
 	prometheusGatherer      prometheus.Gatherer
+	cardinalityLimit        *int
 
 	// Exponential histogram configuration
 	useExponentialHistogram      bool
@@ -108,5 +109,15 @@ func WithPrometheusRegistry(registerer prometheus.Registerer, gatherer prometheu
 	return func(c *statsConfig) {
 		c.prometheusRegisterer = registerer
 		c.prometheusGatherer = gatherer
+	}
+}
+
+// WithCardinalityLimit sets the global OpenTelemetry metric cardinality limit.
+// A positive value caps the number of unique attribute sets per instrument per collect cycle.
+// Zero or a negative value disables the limit.
+// Overrides OpenTelemetry.metrics.cardinalityLimit and OTEL_GO_X_CARDINALITY_LIMIT.
+func WithCardinalityLimit(limit int) Option {
+	return func(c *statsConfig) {
+		c.cardinalityLimit = &limit
 	}
 }

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,7 @@ import (
 
 	obskit "github.com/rudderlabs/rudder-observability-kit/go/labels"
 
+	"github.com/rudderlabs/rudder-go-kit/config"
 	"github.com/rudderlabs/rudder-go-kit/logger"
 	"github.com/rudderlabs/rudder-go-kit/stats/internal/otel"
 )
@@ -117,6 +120,12 @@ func (s *otelStats) Start(ctx context.Context, goFactory GoRoutineFactory) error
 
 	meterProviderOptions := []otel.MeterProviderOption{
 		otel.WithMeterProviderExportsInterval(s.otelConfig.metricsExportInterval),
+	}
+	if limit := resolveStartupCardinalityLimit(s.otelConfig, s.logger); limit != nil {
+		meterProviderOptions = append(
+			meterProviderOptions,
+			otel.WithCardinalityLimit(*limit),
+		)
 	}
 
 	// Configure default histogram aggregation (exponential takes precedence over explicit buckets)
@@ -541,14 +550,77 @@ func buildOTelInstrument[T any](
 }
 
 type otelStatsConfig struct {
-	tracesEndpoint           string
-	tracingSamplingRate      float64
-	withTracingSyncer        bool
-	withOTLPHTTP             bool
-	metricsEndpoint          string
-	metricsExportInterval    time.Duration
-	enablePrometheusExporter bool
-	prometheusMetricsPort    int
+	tracesEndpoint                    string
+	tracingSamplingRate               float64
+	withTracingSyncer                 bool
+	withOTLPHTTP                      bool
+	metricsEndpoint                   string
+	metricsExportInterval             time.Duration
+	metricsCardinalityLimit           *int
+	metricsCardinalityLimitConfigured bool
+	enablePrometheusExporter          bool
+	prometheusMetricsPort             int
+}
+
+const (
+	metricsCardinalityLimitConfigKey = "OpenTelemetry.metrics.cardinalityLimit"
+	metricsCardinalityLimitEnvKey    = "OTEL_GO_X_CARDINALITY_LIMIT"
+)
+
+// resolveConfiguredCardinalityLimit evaluates WithCardinalityLimit and
+// OpenTelemetry.metrics.cardinalityLimit when constructing stats.
+// configured=true prevents Start from falling back to OTEL_GO_X_CARDINALITY_LIMIT
+// even when the higher-priority config value was invalid and fell back to the SDK default.
+func resolveConfiguredCardinalityLimit(cfg *config.Config, log logger.Logger, explicit *int) (limit *int, configured bool) {
+	if explicit != nil {
+		v := *explicit
+		return &v, true
+	}
+	if cfg == nil {
+		return nil, false
+	}
+	val, ok, err := cfg.LookupInt(metricsCardinalityLimitConfigKey)
+	if !ok {
+		return nil, false
+	}
+	if err != nil {
+		log.Warnn(
+			"Invalid OpenTelemetry metrics cardinality limit; using SDK default",
+			logger.NewStringField("source", metricsCardinalityLimitConfigKey),
+			obskit.Error(err),
+		)
+		return nil, true
+	}
+	return &val, true
+}
+
+// resolveStartupCardinalityLimit preserves OTEL_GO_X_CARDINALITY_LIMIT support
+// removed in go.opentelemetry.io/otel/sdk/metric v1.48.0, reading the process
+// environment at meter provider startup with precedence:
+// WithCardinalityLimit option > OpenTelemetry.metrics.cardinalityLimit > OTEL_GO_X_CARDINALITY_LIMIT > SDK default (2000).
+func resolveStartupCardinalityLimit(otelCfg otelStatsConfig, log logger.Logger) *int {
+	if otelCfg.metricsCardinalityLimit != nil {
+		v := *otelCfg.metricsCardinalityLimit
+		return &v
+	}
+	if otelCfg.metricsCardinalityLimitConfigured {
+		return nil
+	}
+	raw := strings.TrimSpace(os.Getenv(metricsCardinalityLimitEnvKey))
+	if raw == "" {
+		return nil
+	}
+	limit, err := strconv.Atoi(raw)
+	if err != nil {
+		log.Warnn(
+			"Invalid OpenTelemetry metrics cardinality limit; using SDK default",
+			logger.NewStringField("source", metricsCardinalityLimitEnvKey),
+			logger.NewStringField("value", raw),
+			obskit.Error(err),
+		)
+		return nil
+	}
+	return &limit
 }
 
 type prometheusLogger struct{ l logger.Logger }

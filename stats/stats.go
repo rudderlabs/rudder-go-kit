@@ -120,23 +120,29 @@ func NewStats(
 		if statsConfig.prometheusGatherer != nil {
 			gatherer = statsConfig.prometheusGatherer
 		}
+		statsLogger := loggerFactory.NewLogger().Child("stats")
+		cardinalityLimit, cardinalityLimitConfigured := resolveConfiguredCardinalityLimit(
+			config, statsLogger, statsConfig.cardinalityLimit,
+		)
 		return &otelStats{
 			config:                   statsConfig,
 			stopBackgroundCollection: func() {},
 			meter:                    otel.GetMeterProvider().Meter(defaultMeterName),
-			logger:                   loggerFactory.NewLogger().Child("stats"),
+			logger:                   statsLogger,
 			prometheusRegisterer:     registerer,
 			prometheusGatherer:       gatherer,
 			tracerProvider:           noop.NewTracerProvider(),
 			otelConfig: otelStatsConfig{
-				tracesEndpoint:           config.GetStringVar("", "OpenTelemetry.traces.endpoint"),
-				tracingSamplingRate:      config.GetFloat64Var(0.1, "OpenTelemetry.traces.samplingRate"),
-				withTracingSyncer:        config.GetBoolVar(false, "OpenTelemetry.traces.withSyncer"),
-				withOTLPHTTP:             config.GetBoolVar(false, "OpenTelemetry.traces.withOTLPHTTP"),
-				metricsEndpoint:          config.GetStringVar("", "OpenTelemetry.metrics.endpoint"),
-				metricsExportInterval:    config.GetDurationVar(5, time.Second, "OpenTelemetry.metrics.exportInterval"),
-				enablePrometheusExporter: config.GetBoolVar(false, "OpenTelemetry.metrics.prometheus.enabled"),
-				prometheusMetricsPort:    config.GetIntVar(0, 1, "OpenTelemetry.metrics.prometheus.port"),
+				tracesEndpoint:                    config.GetStringVar("", "OpenTelemetry.traces.endpoint"),
+				tracingSamplingRate:               config.GetFloat64Var(0.1, "OpenTelemetry.traces.samplingRate"),
+				withTracingSyncer:                 config.GetBoolVar(false, "OpenTelemetry.traces.withSyncer"),
+				withOTLPHTTP:                      config.GetBoolVar(false, "OpenTelemetry.traces.withOTLPHTTP"),
+				metricsEndpoint:                   config.GetStringVar("", "OpenTelemetry.metrics.endpoint"),
+				metricsExportInterval:             config.GetDurationVar(5, time.Second, "OpenTelemetry.metrics.exportInterval"),
+				metricsCardinalityLimit:           cardinalityLimit,
+				metricsCardinalityLimitConfigured: cardinalityLimitConfigured,
+				enablePrometheusExporter:          config.GetBoolVar(false, "OpenTelemetry.metrics.prometheus.enabled"),
+				prometheusMetricsPort:             config.GetIntVar(0, 1, "OpenTelemetry.metrics.prometheus.port"),
 			},
 			collectorAggregator: &aggregatedCollector{},
 		}

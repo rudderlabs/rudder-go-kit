@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -1479,4 +1480,78 @@ func TestReloadableConcurrentFirstRequest(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestLookupInt(t *testing.T) {
+	unsetEnv := func(t *testing.T, key string) {
+		t.Helper()
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+
+	t.Run("unset returns false", func(t *testing.T) {
+		t.Setenv("CONFIG_PATH", filepath.Join(t.TempDir(), "missing.yaml"))
+		unsetEnv(t, "RSERVER_OPEN_TELEMETRY_METRICS_CARDINALITY_LIMIT")
+
+		c := New()
+		val, ok, err := c.LookupInt("OpenTelemetry.metrics.cardinalityLimit")
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.Zero(t, val)
+	})
+
+	t.Run("accepts integers and integer strings", func(t *testing.T) {
+		t.Setenv("CONFIG_PATH", filepath.Join(t.TempDir(), "missing.yaml"))
+		c := New()
+		c.Set("test.int", 42)
+		c.Set("test.int64", int64(100))
+		c.Set("test.str", " 25 ")
+		c.Set("test.zero", 0)
+
+		val, ok, err := c.LookupInt("test.int")
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, 42, val)
+
+		val, ok, err = c.LookupInt("test.int64")
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, 100, val)
+
+		val, ok, err = c.LookupInt("test.str")
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, 25, val)
+
+		val, ok, err = c.LookupInt("test.zero")
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, 0, val)
+	})
+
+	t.Run("rejects floats, slices, maps, and blank strings", func(t *testing.T) {
+		t.Setenv("CONFIG_PATH", filepath.Join(t.TempDir(), "missing.yaml"))
+		c := New()
+		c.Set("test.float", 0.0)
+		c.Set("test.slice", []any{5})
+		c.Set("test.map", map[string]any{"a": 1})
+		c.Set("test.blank", " ")
+
+		for _, key := range []string{"test.float", "test.slice", "test.map", "test.blank"} {
+			_, ok, err := c.LookupInt(key)
+			require.True(t, ok, "expected key %s to be reported as set", key)
+			require.Error(t, err, "expected key %s to fail integer validation", key)
+		}
+	})
+
+	t.Run("reads prefixed env var", func(t *testing.T) {
+		t.Setenv("CONFIG_PATH", filepath.Join(t.TempDir(), "missing.yaml"))
+		t.Setenv("CUSTOM_OPEN_TELEMETRY_METRICS_CARDINALITY_LIMIT", "123")
+		c := New(WithEnvPrefix("CUSTOM"))
+
+		val, ok, err := c.LookupInt("OpenTelemetry.metrics.cardinalityLimit")
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, 123, val)
+	})
 }
