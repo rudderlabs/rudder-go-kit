@@ -138,6 +138,15 @@ func WithPrometheusExporter(registerer prometheus.Registerer) MeterProviderOptio
 	}
 }
 
+// WithCardinalityLimit sets the global cardinality limit for the MeterProvider.
+// A positive value caps the number of unique attribute sets per instrument per collect cycle.
+// Zero or a negative value disables the limit.
+func WithCardinalityLimit(limit int) MeterProviderOption {
+	return func(c *meterProviderConfig) {
+		c.cardinalityLimit = &limit
+	}
+}
+
 // WithDefaultHistogramBucketBoundaries lets you overwrite the default buckets for all histograms.
 func WithDefaultHistogramBucketBoundaries(boundaries []float64) MeterProviderOption {
 	return func(c *meterProviderConfig) {

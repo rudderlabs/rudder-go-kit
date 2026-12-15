@@ -216,6 +216,9 @@ func (m *Manager) getMeterProviderOptions(c config, res *resource.Resource, r sd
 	if c.meterProviderConfig.defaultHistogramBuckets != nil {
 		views = append(views, c.meterProviderConfig.defaultHistogramBuckets)
 	}
+	if c.meterProviderConfig.cardinalityLimit != nil {
+		opts = append(opts, sdkmetric.WithCardinalityLimit(*c.meterProviderConfig.cardinalityLimit))
+	}
 	if len(views) > 0 {
 		opts = append(opts, sdkmetric.WithView(views...))
 	}
@@ -317,6 +320,7 @@ type meterProviderConfig struct {
 	grpcEndpoint            *string
 	prometheusRegisterer    promClient.Registerer
 	otlpMetricGRPCOptions   []otlpmetricgrpc.Option
+	cardinalityLimit        *int
 }
 
 type logger interface {

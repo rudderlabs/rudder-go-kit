@@ -35,6 +35,8 @@ package config
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -148,6 +150,64 @@ func (c *Config) IsSet(key string) bool {
 	c.vLock.RLock()
 	defer c.vLock.RUnlock()
 	return c.isSetInternal(key)
+}
+
+// LookupInt returns the integer value configured for key without coercing
+// non-integer types such as floats, slices, or maps.
+// It returns (0, false, nil) when key is not set, and (0, true, err) when key
+// is set to a value that is not a valid integer.
+func (c *Config) LookupInt(key string) (int, bool, error) {
+	c.vLock.RLock()
+	c.bindEnv(key)
+	val := c.v.Get(key)
+	c.vLock.RUnlock()
+
+	if val == nil {
+		return 0, false, nil
+	}
+	switch v := val.(type) {
+	case int:
+		return v, true, nil
+	case int8:
+		return int(v), true, nil
+	case int16:
+		return int(v), true, nil
+	case int32:
+		return int(v), true, nil
+	case int64:
+		n := int(v)
+		if int64(n) == v {
+			return n, true, nil
+		}
+		return 0, true, fmt.Errorf("config key %q integer value overflows int", key)
+	case uint:
+		if uint64(v) <= uint64(math.MaxInt) {
+			return int(v), true, nil
+		}
+		return 0, true, fmt.Errorf("config key %q integer value overflows int", key)
+	case uint8:
+		return int(v), true, nil
+	case uint16:
+		return int(v), true, nil
+	case uint32:
+		if uint64(v) <= uint64(math.MaxInt) {
+			return int(v), true, nil
+		}
+		return 0, true, fmt.Errorf("config key %q integer value overflows int", key)
+	case uint64:
+		if v <= uint64(math.MaxInt) {
+			return int(v), true, nil
+		}
+		return 0, true, fmt.Errorf("config key %q integer value overflows int", key)
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0, true, fmt.Errorf("config key %q must be an integer: %w", key, err)
+		}
+		return n, true, nil
+	default:
+		return 0, true, fmt.Errorf("config key %q must be an integer", key)
+	}
 }
 
 // isSetInternal checks if config is set for a key. Caller needs to hold a read lock on vLock.
