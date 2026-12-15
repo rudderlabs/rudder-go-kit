@@ -49,7 +49,7 @@ require (
 	github.com/prometheus/common v0.74.0
 	github.com/rudderlabs/rudder-observability-kit v0.0.8
 	github.com/rudderlabs/rudder-schemas v0.12.1
-	github.com/rudderlabs/sonnet v1.0.2
+	github.com/rudderlabs/sonnet v1.0.3
 	github.com/samber/lo v1.53.0
 	github.com/segmentio/kafka-go v0.4.51
 	github.com/shirou/gopsutil/v3 v3.24.5

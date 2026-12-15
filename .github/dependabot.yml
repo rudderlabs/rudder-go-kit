@@ -34,3 +34,5 @@ updates:
       interval: "daily"
     cooldown:
       default-days: 10
+      exclude:
+        - "rudderlabs/*"
