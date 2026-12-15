@@ -48,13 +48,17 @@ type S3Manager struct {
 	config *S3Config
 
 	sessionConfig *awsutil.SessionConfig
+	credentials   credentialPolicy
 	client        *s3.Client
 	clientMu      sync.Mutex
 }
 
-// news3Manager creates a new file manager for S3 using v2 AWS SDK.
+// NewS3Manager creates a new file manager for S3 using v2 AWS SDK.
+// A config with no role and no static key pair gets an error on the first request, unless opts include
+// WithDefaultCredentialChain or the DefaultCredentialChainKey setting in kitconfig allows it.
 func NewS3Manager(
 	kitconfig *kitconfig.Config, config map[string]any, log logger.Logger, defaultTimeout func() time.Duration,
+	opts ...ManagerOption,
 ) (*S3Manager, error) {
 	var s3Config S3Config
 	if err := mapstructure.Decode(config, &s3Config); err != nil {
@@ -64,6 +68,10 @@ func NewS3Manager(
 	sessionConfig, err := awsutil.NewSimpleSessionConfig(config, ServiceName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create AWS session config: %w", err)
+	}
+	options := applyManagerOptions(opts)
+	if options.defaultChainMode == "" {
+		options.defaultChainMode = kitconfig.GetStringVar(DefaultCredentialChainRefuse, DefaultCredentialChainKey)
 	}
 
 	s3Config.RegionHint = kitconfig.GetStringVar("us-east-1", "AWS_S3_REGION_HINT")
@@ -81,6 +89,7 @@ func NewS3Manager(
 		},
 		config:        &s3Config,
 		sessionConfig: sessionConfig,
+		credentials:   credentialPolicy{optIn: options.defaultCredentialChain, mode: options.defaultChainMode},
 	}, nil
 }
 
@@ -269,6 +278,10 @@ func (m *S3Manager) getClient(ctx context.Context) (*s3.Client, error) {
 
 	if m.config.Bucket == "" {
 		return nil, errors.New("no storage bucket configured to downloader")
+	}
+
+	if err := m.credentials.check(m.sessionConfig, m.logger, ServiceName, m.config.Bucket); err != nil {
+		return nil, fmt.Errorf("selecting S3 credentials: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, m.getTimeout())

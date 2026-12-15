@@ -75,3 +75,44 @@ func TestCreateAWSConfigWebIdentitySessionName(t *testing.T) {
 	require.Equal(t, "30bK6N9S6Ca7C0SGITpgVsmRlIs", gotSessionName)
 	require.Equal(t, "arn:aws:iam::422074288268:role/data-plane-service-account", gotRoleARN)
 }
+
+// CreateAWSConfig repeats the credential check, so a caller that builds a SessionConfig by hand gets the same refusal.
+func TestCreateAWSConfigRequireExplicitCredentials(t *testing.T) {
+	tests := []struct {
+		name    string
+		config  SessionConfig
+		wantErr error
+	}{
+		{name: "no role and no keys", config: SessionConfig{Region: "us-east-1"}, wantErr: ErrDefaultCredentialChainNotAllowed},
+		{name: "half a key pair", config: SessionConfig{Region: "us-east-1", AccessKeyID: "AKIATEST"}, wantErr: ErrIncompleteStaticKeys},
+		{name: "role named with role auth off", config: SessionConfig{Region: "us-east-1", IAMRoleARN: "arn:aws:iam::111111111111:role/test"}, wantErr: ErrRoleBasedAuthDisabled},
+		{name: "role auth on without a role", config: SessionConfig{Region: "us-east-1", RoleBasedAuth: true, ExternalID: "x"}, wantErr: ErrDefaultCredentialChainNotAllowed},
+		{name: "role auth on without a role but with static keys", config: SessionConfig{Region: "us-east-1", RoleBasedAuth: true, ExternalID: "x", AccessKeyID: "AKIATEST", AccessKey: "secret"}, wantErr: ErrDefaultCredentialChainNotAllowed},
+		{name: "static keys", config: SessionConfig{Region: "us-east-1", AccessKeyID: "AKIATEST", AccessKey: "secret"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, k := range []string{
+				"AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY", "AWS_SECRET_KEY",
+				"AWS_SESSION_TOKEN", "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE",
+				"AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+			} {
+				t.Setenv(k, "")
+			}
+			t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+			t.Setenv("AWS_CONFIG_FILE", filepath.Join(dir, "none"))
+			t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "none"))
+			tc.config.RequireExplicitCredentials = true
+			cfg, err := CreateAWSConfig(t.Context(), &tc.config)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			creds, err := cfg.Credentials.Retrieve(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, "AKIATEST", creds.AccessKeyID)
+		})
+	}
+}

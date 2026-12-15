@@ -35,6 +35,47 @@ type SessionConfig struct {
 	Timeout             *time.Duration `mapstructure:"timeout"`
 	SharedConfigProfile string         `mapstructure:"sharedConfigProfile"`
 	MaxIdleConnsPerHost int            `mapstructure:"maxIdleConnsPerHost"`
+	// RequireExplicitCredentials makes CreateAWSConfig refuse a config that has neither a role nor both static keys.
+	// Without it the SDK default credential chain runs, which on our pods is the pod's own identity.
+	// Set in code only, never from config.
+	RequireExplicitCredentials bool `mapstructure:"-"`
+}
+
+var (
+	// ErrDefaultCredentialChainNotAllowed means the config has no role and no static key pair,
+	// and RequireExplicitCredentials forbids the SDK default credential chain.
+	ErrDefaultCredentialChainNotAllowed = errors.New("awsutil: no role and no static keys in config, and the default credential chain is not allowed")
+	// ErrRoleBasedAuthDisabled means the config names an IAM role, sets roleBasedAuth to false and has no static
+	// key pair, while RequireExplicitCredentials forbids the SDK default credential chain.
+	ErrRoleBasedAuthDisabled = errors.New("awsutil: config names an IAM role with roleBasedAuth false and has no static keys")
+	// ErrIncompleteStaticKeys means the config has one half of a static key pair and no role,
+	// while RequireExplicitCredentials forbids the SDK default credential chain.
+	ErrIncompleteStaticKeys = errors.New("awsutil: config has only one of accessKeyID and accessKey")
+)
+
+// CheckCredentialSource returns nil when CreateAWSConfig may build credentials from config.
+// With RequireExplicitCredentials, only a role (RoleBasedAuth with an IAMRoleARN) or a static key pair passes.
+// Without it, every config passes. It follows the branch order of CreateAWSConfig, where RoleBasedAuth wins.
+func (c *SessionConfig) CheckCredentialSource() error {
+	if !c.RequireExplicitCredentials {
+		return nil
+	}
+	if c.RoleBasedAuth {
+		if c.IAMRoleARN != "" {
+			return nil
+		}
+		return ErrDefaultCredentialChainNotAllowed
+	}
+	if c.AccessKeyID != "" && c.AccessKey != "" {
+		return nil
+	}
+	if c.IAMRoleARN != "" {
+		return ErrRoleBasedAuthDisabled
+	}
+	if c.AccessKeyID != "" || c.AccessKey != "" {
+		return ErrIncompleteStaticKeys
+	}
+	return ErrDefaultCredentialChainNotAllowed
 }
 
 // CreateAWSConfig creates an AWS config using the provided SessionConfig.
@@ -51,6 +92,9 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 
 	if config == nil {
 		return zero, errors.New("awsutil: SessionConfig cannot be nil")
+	}
+	if err := config.CheckCredentialSource(); err != nil {
+		return zero, err
 	}
 
 	httpClient := configureHTTPClient(config)
