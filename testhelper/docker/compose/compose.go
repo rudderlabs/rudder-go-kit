@@ -179,9 +179,9 @@ func (c *Compose) extractServiceInfo(ctx context.Context) error {
 		}
 
 		for _, label := range config.Labels {
-			if strings.HasPrefix(label, "compose-test-expose") {
+			if after, ok := strings.CutPrefix(label, "compose-test-expose"); ok {
 				s := strings.SplitN(
-					strings.TrimPrefix(label, "compose-test-expose"),
+					after,
 					"=",
 					2,
 				)
