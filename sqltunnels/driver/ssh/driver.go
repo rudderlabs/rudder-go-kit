@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/rudderlabs/rudder-go-kit/sqltunnels/tunnel"
@@ -147,11 +148,11 @@ func (ec *ErrorCombiner) Combine(err error) {
 }
 
 func (ec *ErrorCombiner) Error() string {
-	err := ""
+	var err strings.Builder
 	for _, e := range *ec {
-		err += e.Error()
+		err.WriteString(e.Error())
 	}
-	return err
+	return err.String()
 }
 
 func (ec *ErrorCombiner) ErrorOrNil() error {
