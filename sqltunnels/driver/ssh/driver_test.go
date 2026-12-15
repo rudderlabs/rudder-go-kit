@@ -92,6 +92,9 @@ func TestConnections(t *testing.T) {
 
 		db, err := sql.Open("sql+ssh", encoded)
 		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, db.Close())
+		})
 
 		err = db.PingContext(ctx)
 		require.NoError(t, err)
@@ -103,9 +106,6 @@ func TestConnections(t *testing.T) {
 		err = row.Scan(&one)
 		require.NoError(t, err)
 		require.Equal(t, 1, one)
-
-		err = db.Close()
-		require.NoError(t, err)
 	})
 
 	t.Run("clickhouse", func(t *testing.T) {
@@ -117,6 +117,9 @@ func TestConnections(t *testing.T) {
 
 		db, err := sql.Open("sql+ssh", encoded)
 		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, db.Close())
+		})
 
 		err = db.PingContext(ctx)
 		require.NoError(t, err)
@@ -128,8 +131,5 @@ func TestConnections(t *testing.T) {
 		err = row.Scan(&one)
 		require.NoError(t, err)
 		require.Equal(t, 1, one)
-
-		err = db.Close()
-		require.NoError(t, err)
 	})
 }

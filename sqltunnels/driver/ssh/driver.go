@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -15,33 +16,37 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/sqltunnels/tunnel"
 )
 
-// sql -> Open(name)-> conn
-// sql -> DriverCtx -> Connector -> OpenCtx(name) ->driver.Conn
-
-// Issues:
-// 1. The connection string would change, so we would need to lock it down to use postgres one ?
-// 2. The next thing is getting the driver.Conn object from the sql.Open() or pq.Open(). This needs to be fixed,
-// to allow for the streamlining of the fetch of driver.Conn
-
 var (
 	_ driver.DriverContext = &Driver{}
 	_ driver.Connector     = &Connector{}
+
+	errConnectorClosed = errors.New("connector is closed")
 )
 
 func init() {
 	sql.Register("sql+ssh", &Driver{})
 }
 
+type sshTunnel interface {
+	Addr() string
+	Close() error
+}
+
 type Driver struct{}
 
-func (driver *Driver) Open(string) (driver.Conn, error) {
+func (d *Driver) Open(string) (driver.Conn, error) {
 	return nil, fmt.Errorf("not implemented")
 }
 
 // OpenConnector creates a connector for the encoded dsn provided which contains
-// the sshconfig
-func (driver *Driver) OpenConnector(name string) (driver.Connector, error) {
-	// Decode the SSH Config from the encoded name.
+// the sshconfig.
+func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
+	return d.openConnector(name, func(cfg *tunnel.SSHConfig) (sshTunnel, error) {
+		return tunnel.ListenAndForward(cfg)
+	})
+}
+
+func (d *Driver) openConnector(name string, listen func(*tunnel.SSHConfig) (sshTunnel, error)) (driver.Connector, error) {
 	sshConfig := &Config{}
 	remoteHostDSN, err := sshConfig.DecodeFromDSN(name)
 	if err != nil {
@@ -53,8 +58,15 @@ func (driver *Driver) OpenConnector(name string) (driver.Connector, error) {
 		return nil, fmt.Errorf("parsing the remote host dsn: %w", err)
 	}
 
-	remotePort, _ := strconv.Atoi(remoteParsed.Port())
-	// Setup the tunnel config from the ssh config.
+	remotePortStr := remoteParsed.Port()
+	remotePort, err := strconv.Atoi(remotePortStr)
+	if err != nil {
+		return nil, fmt.Errorf("parsing remote port %q: %w", remotePortStr, err)
+	}
+	if remotePort < 1 || remotePort > 65535 {
+		return nil, fmt.Errorf("invalid remote port %d: %w", remotePort, strconv.ErrRange)
+	}
+
 	config := &tunnel.SSHConfig{
 		User:       sshConfig.User,
 		Host:       sshConfig.Host,
@@ -64,100 +76,159 @@ func (driver *Driver) OpenConnector(name string) (driver.Connector, error) {
 		RemotePort: remotePort,
 	}
 
-	t, err := tunnel.ListenAndForward(config)
+	t, err := listen(config)
 	if err != nil {
 		return nil, fmt.Errorf("creating instance of tunnel: %w", err)
 	}
 
-	var host, port string
-	host, port, err = net.SplitHostPort(t.Addr())
+	host, port, err := net.SplitHostPort(t.Addr())
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(fmt.Errorf("splitting tunnel address %q: %w", t.Addr(), err), t.Close())
+	}
+
+	localDSN, err := replaceHostPort(remoteHostDSN, host, port)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("replacing host and port in dsn: %w", err), t.Close())
 	}
 
 	return &Connector{
 		tunnel:   t,
 		dsn:      remoteHostDSN,
-		localDSN: replaceHostPort(remoteHostDSN, host, port),
+		localDSN: localDSN,
 	}, nil
 }
 
 type Connector struct {
 	dsn      string
 	db       *sql.DB
-	tunnel   *tunnel.SSH
+	tunnel   sshTunnel
 	localDSN string
 
-	mu sync.Mutex
+	mu        sync.Mutex
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	var err error
-
-	if c.db == nil {
-		parsed, _ := url.Parse(c.localDSN)
-		c.db, err = sql.Open(parsed.Scheme, c.localDSN)
-		if err != nil {
-			return nil, fmt.Errorf("over ssh tunnel: %w", err)
-		}
+	if c.closed {
+		c.mu.Unlock()
+		return nil, errConnectorClosed
 	}
 
-	conn, err := c.db.Driver().Open(c.localDSN)
+	if c.db == nil {
+		parsed, err := url.Parse(c.localDSN)
+		if err != nil {
+			c.mu.Unlock()
+			return nil, fmt.Errorf("parsing local dsn: %w", err)
+		}
+		db, err := sql.Open(parsed.Scheme, c.localDSN)
+		if err != nil {
+			c.mu.Unlock()
+			return nil, fmt.Errorf("over ssh tunnel: %w", err)
+		}
+		c.db = db
+	}
+	drv := c.db.Driver()
+	localDSN := c.localDSN
+	c.mu.Unlock()
+
+	conn, err := drv.Open(localDSN)
 	if err != nil {
 		return nil, fmt.Errorf("opening connection: %w", err)
+	}
+
+	// Re-check closed after unlocking so a concurrent Close never leaks an open
+	// connection to the caller.
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return nil, errors.Join(errConnectorClosed, conn.Close())
 	}
 
 	return conn, nil
 }
 
 func (c *Connector) Driver() driver.Driver {
-	return c.db.Driver()
-}
-
-// Close needs to run best effort protocol to try and close
-// the underlying resources. In case it's unable to close the connection,
-// we need to be able to send the combined errors to layers above.
-func (c *Connector) Close() (resultErr error) {
-	var combiner ErrorCombiner
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.db != nil {
-		if err := c.db.Close(); err != nil {
-			combiner.Combine(fmt.Errorf("closing underlying db connection: %w", err))
-		}
+		return c.db.Driver()
 	}
-
-	if err := c.tunnel.Close(); err != nil {
-		combiner.Combine(fmt.Errorf("closing underlying tunnel connection: %w", err))
-	}
-
-	return combiner.ErrorOrNil()
+	return &Driver{}
 }
 
-func replaceHostPort(baseurl, newHost, newPort string) string {
-	parsed, _ := url.Parse(baseurl)
+// Close shuts down the underlying pool and SSH tunnel once, combining any
+// errors so callers observe every shutdown failure.
+func (c *Connector) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		db := c.db
+		t := c.tunnel
+		c.mu.Unlock()
+
+		var combiner ErrorCombiner
+		if db != nil {
+			if err := db.Close(); err != nil {
+				combiner.Combine(fmt.Errorf("closing underlying db connection: %w", err))
+			}
+		}
+
+		if t != nil {
+			if err := t.Close(); err != nil {
+				combiner.Combine(fmt.Errorf("closing underlying tunnel connection: %w", err))
+			}
+		}
+
+		c.closeErr = combiner.ErrorOrNil()
+	})
+
+	return c.closeErr
+}
+
+func replaceHostPort(baseurl, newHost, newPort string) (string, error) {
+	parsed, err := url.Parse(baseurl)
+	if err != nil {
+		return "", err
+	}
 	parsed.Host = net.JoinHostPort(newHost, newPort)
-	return parsed.String()
+	return parsed.String(), nil
 }
 
 type ErrorCombiner []error
 
 func (ec *ErrorCombiner) Combine(err error) {
+	if ec == nil || err == nil {
+		return
+	}
 	*ec = append(*ec, err)
 }
 
 func (ec *ErrorCombiner) Error() string {
+	if ec == nil {
+		return ""
+	}
 	var err strings.Builder
 	for _, e := range *ec {
+		if e == nil {
+			continue
+		}
 		err.WriteString(e.Error())
 	}
 	return err.String()
 }
 
 func (ec *ErrorCombiner) ErrorOrNil() error {
-	if len(*ec) == 0 {
+	if ec == nil {
 		return nil
 	}
-	return ec
+	for _, e := range *ec {
+		if e != nil {
+			return ec
+		}
+	}
+	return nil
 }

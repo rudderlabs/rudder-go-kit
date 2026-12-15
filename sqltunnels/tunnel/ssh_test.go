@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/phayes/freeport"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/sqltunnels/tunnel"
@@ -95,6 +98,76 @@ func Test_SSH_ListenAndForward(t *testing.T) {
 
 		require.EqualError(t, err, fmt.Sprintf("server \"127.0.0.1:%d\" dial error: dial tcp 127.0.0.1:%d: connect: connection refused", port, port))
 		require.Nil(t, sshTunnel)
+	})
+
+	t.Run("host key callback rejects server", func(t *testing.T) {
+		privateKey, publicKey := testhelper.SSHKeyPairs(t)
+		sshPort := testhelper.SSHServer(t, publicKey)
+
+		hostKeyErr := errors.New("untrusted host key")
+		var called atomic.Bool
+
+		config := tunnel.SSHConfig{
+			User:       "any",
+			Host:       "localhost",
+			Port:       sshPort,
+			PrivateKey: privateKey,
+			HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+				called.Store(true)
+				return hostKeyErr
+			},
+			RemoteHost: "localhost",
+			RemotePort: freeport.GetPort(),
+		}
+
+		ignore := goleak.IgnoreCurrent()
+		t.Cleanup(func() { goleak.VerifyNone(t, ignore) })
+
+		sshTunnel, err := tunnel.ListenAndForward(&config)
+		require.Nil(t, sshTunnel)
+		require.ErrorIs(t, err, hostKeyErr)
+		require.True(t, called.Load())
+	})
+
+	t.Run("host key callback accepts server", func(t *testing.T) {
+		privateKey, publicKey := testhelper.SSHKeyPairs(t)
+		sshPort := testhelper.SSHServer(t, publicKey)
+
+		echo := &echoServer{}
+		echo.Listen(t)
+
+		var gotKey atomic.Bool
+		config := tunnel.SSHConfig{
+			User:       "any",
+			Host:       "localhost",
+			Port:       sshPort,
+			PrivateKey: privateKey,
+			HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+				gotKey.Store(key != nil)
+				return nil
+			},
+			RemoteHost: "localhost",
+			RemotePort: echo.Addr().(*net.TCPAddr).Port,
+		}
+
+		ignore := goleak.IgnoreCurrent()
+		t.Cleanup(func() { goleak.VerifyNone(t, ignore) })
+
+		sshTunnel, err := tunnel.ListenAndForward(&config)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, sshTunnel.Close())
+		})
+
+		require.True(t, gotKey.Load())
+
+		conn, err := net.Dial("tcp", sshTunnel.Addr())
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, conn.Close())
+		})
+
+		require.NoError(t, helloWorld(conn))
 	})
 
 	t.Run("remote endpoint not available", func(t *testing.T) {
@@ -210,6 +283,143 @@ func Test_SSH_ListenAndForward(t *testing.T) {
 	})
 }
 
+func Test_SSH_Close_StalledLocalClient(t *testing.T) {
+	privateKey, publicKey := testhelper.SSHKeyPairs(t)
+	sshPort := testhelper.SSHServer(t, publicKey)
+
+	remoteListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var (
+		remoteWG     sync.WaitGroup
+		remoteConnMu sync.Mutex
+		remoteConns  []net.Conn
+		blockOnce    sync.Once
+		doneOnce     sync.Once
+	)
+	writeBlocked := make(chan struct{})
+	remoteDone := make(chan struct{})
+
+	t.Cleanup(func() {
+		if err := remoteListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			require.NoError(t, err)
+		}
+		remoteConnMu.Lock()
+		for _, c := range remoteConns {
+			if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				require.NoError(t, err)
+			}
+		}
+		remoteConnMu.Unlock()
+		remoteWG.Wait()
+	})
+
+	remoteWG.Go(func() {
+		for {
+			conn, err := remoteListener.Accept()
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if err != nil {
+				t.Log("remote accept error:", err)
+				return
+			}
+
+			remoteConnMu.Lock()
+			remoteConns = append(remoteConns, conn)
+			remoteConnMu.Unlock()
+
+			remoteWG.Go(func() {
+				defer doneOnce.Do(func() { close(remoteDone) })
+				defer func() {
+					if closeErr := conn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+						t.Log("closing remote conn:", closeErr)
+					}
+				}()
+
+				chunk := make([]byte, 64*1024)
+				for {
+					if err := conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+						return
+					}
+					_, err := conn.Write(chunk)
+					if errors.Is(err, os.ErrDeadlineExceeded) {
+						// Backpressure has filled local and SSH buffers, so the
+						// forwarder is blocked writing to the stalled local client.
+						blockOnce.Do(func() { close(writeBlocked) })
+						if err := conn.SetWriteDeadline(time.Time{}); err != nil {
+							return
+						}
+						for {
+							if _, err := conn.Write(chunk); err != nil {
+								return
+							}
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			})
+		}
+	})
+
+	ignore := goleak.IgnoreCurrent()
+	t.Cleanup(func() { goleak.VerifyNone(t, ignore) })
+
+	config := tunnel.SSHConfig{
+		User:       "any",
+		Host:       "localhost",
+		Port:       sshPort,
+		PrivateKey: privateKey,
+		RemoteHost: "127.0.0.1",
+		RemotePort: remoteListener.Addr().(*net.TCPAddr).Port,
+	}
+
+	sshTunnel, err := tunnel.ListenAndForward(&config)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, sshTunnel.Close())
+	})
+
+	// Never read from conn so its receive buffer fills and stalls the forwarder.
+	conn, err := net.Dial("tcp", sshTunnel.Addr())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, conn.Close())
+	})
+
+	select {
+	case <-writeBlocked:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "timed out waiting for tunnel write to stall")
+	}
+
+	const closers = 2
+	closeErrs := make(chan error, closers)
+	for range closers {
+		go func() {
+			closeErrs <- sshTunnel.Close()
+		}()
+	}
+
+	deadline := time.After(5 * time.Second)
+	for range closers {
+		select {
+		case err := <-closeErrs:
+			require.NoError(t, err)
+		case <-deadline:
+			require.FailNow(t, "Close did not return within 5s with stalled local client")
+		}
+	}
+
+	select {
+	case <-remoteDone:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "remote writer goroutine did not exit after Close")
+	}
+}
+
 func Test_SSH_ListenAndForward_NetworkFailure(t *testing.T) {
 	privateKey, publicKey := testhelper.SSHKeyPairs(t)
 	sshPort := testhelper.SSHServer(t, publicKey)
@@ -233,6 +443,9 @@ func Test_SSH_ListenAndForward_NetworkFailure(t *testing.T) {
 
 	conn, err := net.Dial("tcp", sshTunnel.Addr())
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, conn.Close())
+	})
 
 	err = helloWorld(conn)
 	require.NoError(t, err)

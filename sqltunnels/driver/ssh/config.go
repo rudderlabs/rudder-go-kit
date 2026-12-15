@@ -43,17 +43,26 @@ func (conf *Config) DecodeFromDSN(encodedDSN string) (dsn string, err error) {
 		return "", fmt.Errorf("cannot parse DSN during decode: %w", err)
 	}
 
-	conf.User = parsed.User.Username()
-	conf.Host = parsed.Hostname()
-	conf.Port, _ = strconv.Atoi(parsed.Port())
-	conf.PrivateKey = []byte(parsed.Query().Get("ssh_private_key"))
+	if parsed.User == nil {
+		return "", errors.New("invalid DSN format during decode: missing user info")
+	}
+
+	portStr := parsed.Port()
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return "", fmt.Errorf("invalid ssh port %q during decode: %w", portStr, err)
+	}
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid ssh port %d during decode: %w", port, strconv.ErrRange)
+	}
 
 	values := parsed.Query()
+	privateKey := []byte(values.Get("ssh_private_key"))
 	values.Del("ssh_private_key")
 
 	parsed.RawQuery = values.Encode()
 
-	// remove the middle information of scheme://ssh_user:ssh_password@ssh_host:ssh_port/
+	// Strip the outer SSH prefix (scheme://ssh_user@ssh_host:ssh_port/) to recover the target DSN.
 	split := strings.Split(parsed.String(), "://")
 	if len(split) != 2 {
 		return "", fmt.Errorf("invalid DSN format during decode: splitting by :// gives unexpected results")
@@ -63,6 +72,11 @@ func (conf *Config) DecodeFromDSN(encodedDSN string) (dsn string, err error) {
 	if idx == -1 {
 		return "", errors.New("invalid DSN format: missing / after ssh_port")
 	}
+
+	conf.User = parsed.User.Username()
+	conf.Host = parsed.Hostname()
+	conf.Port = port
+	conf.PrivateKey = privateKey
 
 	return fmt.Sprintf("%s://%s", split[0], split[1][idx+1:]), nil
 }
