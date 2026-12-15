@@ -15,7 +15,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/rudderlabs/rudder-go-kit/stats/internal/otel/prometheus"
@@ -67,6 +67,12 @@ func (m *Manager) Setup(
 		} else if c.tracerProviderConfig.withOTLPHTTP {
 			opts := []otlptracehttp.Option{
 				otlptracehttp.WithEndpoint(c.tracesEndpoint),
+				otlptracehttp.WithRetry(otlptracehttp.RetryConfig{
+					Enabled:         c.retryConfig.Enabled,
+					InitialInterval: c.retryConfig.InitialInterval,
+					MaxInterval:     c.retryConfig.MaxInterval,
+					MaxElapsedTime:  c.retryConfig.MaxElapsedTime,
+				}),
 			}
 			if c.withInsecure {
 				opts = append(opts, otlptracehttp.WithInsecure())
@@ -230,7 +236,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		})
 	}
 
-	done := make(chan error)
+	done := make(chan error, 1)
 	go func() {
 		done <- g.Wait()
 		close(done)

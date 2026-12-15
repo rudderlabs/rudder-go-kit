@@ -60,12 +60,12 @@ func TestTraces(t *testing.T) {
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &data))
 	require.Equal(t, "my-span", data.Name)
 	require.Equal(t, "my-tracer", data.InstrumentationLibrary.Name)
-	require.Equal(t, []tracemodel.Attributes{
-		{
-			Key:   "foo",
-			Value: tracemodel.Value{Type: "STRING", Value: "bar"},
-		},
+	require.Equal(t, []map[string]any{
+		{"foo": "bar"},
 	}, data.Attributes)
+	require.Equal(t, t.Name(), data.Resource["service.name"])
+	require.Equal(t, "v1.2.3", data.Resource["service.version"])
+	require.Equal(t, "my-instance-id", data.Resource["instanceName"])
 	require.Equal(t, "Ok", data.Status.Code)
 	require.InDelta(t, 123, data.EndTime.Sub(data.StartTime).Milliseconds(), 50)
 }
