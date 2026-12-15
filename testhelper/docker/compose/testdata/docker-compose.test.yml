@@ -1,0 +1,41 @@
+version: "3.9"
+
+services:
+  postgresDB:
+    image: postgres:11-alpine
+    environment:
+      - POSTGRES_DB=jobsdb
+      - POSTGRES_PASSWORD=password
+      - POSTGRES_USER=rudder
+    ports:
+      - "5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready" ]
+      interval: 1s
+      retries: 25
+    labels:
+      compose-test-expose.DB_DSN: "postgresql://rudder:password@localhost:{port:5432}/jobsdb"
+  transformer:
+    image: rudderlabs/develop-rudder-transformer:master
+    ports:
+      - "9090"
+  minio:
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46
+    ports:
+      - "9000/tcp"
+    environment:
+      - MINIO_ACCESS_KEY=MYACCESSKEY
+      - MINIO_SECRET_KEY=MYSECRETKEY
+      - MINIO_SITE_REGION=us-east-1
+    command: server /data
+    healthcheck:
+      test: timeout 5s bash -c ':> /dev/tcp/127.0.0.1/9000' || exit 1
+      interval: 1s
+      retries: 25
+  zookeeper:
+    image: zookeeper:3.5
+    hostname: clickhouse-zookeeper
+    healthcheck:
+      test: nc -z localhost 2181 || exit 1
+      interval: 1s
+      retries: 25
