@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.91.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.90.0...v0.91.0) (2026-12-15)
+
+
+### Features
+
+* add the SSH tunnel packages from sql-tunnels ([#1333](https://github.com/rudderlabs/rudder-go-kit/issues/1333)) ([905fbc4](https://github.com/rudderlabs/rudder-go-kit/commit/905fbc49fd62b9db7c0bc711d16e93e0778e8db8))
+* **testhelper:** add the docker compose helpers from compose-test ([#1334](https://github.com/rudderlabs/rudder-go-kit/issues/1334)) ([356ec5c](https://github.com/rudderlabs/rudder-go-kit/commit/356ec5cfe7ade2c1dc70904b281953096d8d2f01))
+
+
+### Miscellaneous
+
+* bump sonnet to v1.0.3 and exclude rudderlabs actions from cooldown ([#1336](https://github.com/rudderlabs/rudder-go-kit/issues/1336)) ([1e6e866](https://github.com/rudderlabs/rudder-go-kit/commit/1e6e866371f56834315686c57d2a048b6aea678f))
+* **deps:** bump aws-actions/configure-aws-credentials from 6.3.1 to 6.3.2 ([#1323](https://github.com/rudderlabs/rudder-go-kit/issues/1323)) ([e83066f](https://github.com/rudderlabs/rudder-go-kit/commit/e83066f6bb76bcebb01c4e6ddd0d5cbc3f2cfc37))
+* **deps:** bump step-security/harden-runner from 2.23.0 to 2.24.0 ([#1328](https://github.com/rudderlabs/rudder-go-kit/issues/1328)) ([53f7f02](https://github.com/rudderlabs/rudder-go-kit/commit/53f7f02d33c19d78d4b6909bda0f2fa047a1ee98))
+* **deps:** bump the all group across 1 directory with 9 updates ([#1330](https://github.com/rudderlabs/rudder-go-kit/issues/1330)) ([35033ca](https://github.com/rudderlabs/rudder-go-kit/commit/35033ca4656a185531836d297a52dd74612d5f2b))
+* **stats:** bump OpenTelemetry to v1.48.0 and adapt stats ([#1338](https://github.com/rudderlabs/rudder-go-kit/issues/1338)) ([0202e3f](https://github.com/rudderlabs/rudder-go-kit/commit/0202e3f80f8a28c87e6a99cbcf647e9d08ec4213))
+
 ## [0.90.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.89.0...v0.90.0) (2026-12-15)
 
 
