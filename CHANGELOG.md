@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.91.1](https://github.com/rudderlabs/rudder-go-kit/compare/v0.91.0...v0.91.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **stats:** restore OTEL_GO_X_CARDINALITY_LIMIT support for OTel v1.48 ([#1342](https://github.com/rudderlabs/rudder-go-kit/issues/1342)) ([e037b62](https://github.com/rudderlabs/rudder-go-kit/commit/e037b621314c7fe12532ad748200c4d3450d3640))
+
+
+### Miscellaneous
+
+* **ci:** harden workflows, migrate PR title check and align dependabot ([#1339](https://github.com/rudderlabs/rudder-go-kit/issues/1339)) ([ed28b7b](https://github.com/rudderlabs/rudder-go-kit/commit/ed28b7b0856e18e150c7841c2638e51c32741ba6))
+
 ## [0.91.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.90.0...v0.91.0) (2026-12-15)
 
 
