@@ -464,8 +464,8 @@ github.com/rudderlabs/rudder-observability-kit v0.0.8 h1:K/4sSuvLHy6P2hSvDpLx6zP
 github.com/rudderlabs/rudder-observability-kit v0.0.8/go.mod h1:kACGy+jiPLV/DUz9YukipOW3ysvxklb41shPB54fxg0=
 github.com/rudderlabs/rudder-schemas v0.12.1 h1:oVzy6hRQ0MiNVxYZC2rF9QjB2oU1KVT3ZdpqNgwDNQ8=
 github.com/rudderlabs/rudder-schemas v0.12.1/go.mod h1:6Px7LOlAeX5YwG/tkgNo+geGzQmhrRxOWbDqmeFN/vY=
-github.com/rudderlabs/sonnet v1.0.2 h1:nPfmDKD9gUwT571Dwtcsx0VIglSchvyNjuRLju4Xs3s=
-github.com/rudderlabs/sonnet v1.0.2/go.mod h1:tjQmKEGAo/xwmhw9AwLkazP5b5m8VpUvWNzPSx4ve0g=
+github.com/rudderlabs/sonnet v1.0.3 h1:Qqc2gfTarEFoaUO63T8FfuUhKlQsJiU1UAlpp7+qGMQ=
+github.com/rudderlabs/sonnet v1.0.3/go.mod h1:PuyDcG8sEXAwEyXJlEs0XT1kuFGS+Y8v+dwqCtK+Zd0=
 github.com/sagikazarmark/locafero v0.12.0 h1:/NQhBAkUb4+fH1jivKHWusDYFjMOOKU88eegjfxfHb4=
 github.com/sagikazarmark/locafero v0.12.0/go.mod h1:sZh36u/YSZ918v0Io+U9ogLYQJ9tLLBmM4eneO6WwsI=
 github.com/samber/lo v1.53.0 h1:t975lj2py4kJPQ6haz1QMgtId2gtmfktACxIXArw3HM=
