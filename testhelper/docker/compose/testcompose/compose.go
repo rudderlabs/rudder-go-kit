@@ -29,14 +29,16 @@ func New(t testing.TB, file compose.File) *TestingCompose {
 
 func (tc *TestingCompose) Start(ctx context.Context) {
 	tc.t.Helper()
+
+	// Register cleanup before Start so containers created before a failure are still torn down.
+	tc.t.Cleanup(func() {
+		tc.Stop(context.Background())
+	})
+
 	err := tc.compose.Start(ctx)
 	if err != nil {
 		tc.t.Fatalf("compose library start: %v", err)
 	}
-
-	tc.t.Cleanup(func() {
-		tc.Stop(context.Background())
-	})
 }
 
 func (tc *TestingCompose) Stop(ctx context.Context) {

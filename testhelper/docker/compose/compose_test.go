@@ -24,9 +24,7 @@ func TestCompose(t *testing.T) {
 
 	t.Run("using file path", func(t *testing.T) {
 		c, err := compose.New(compose.FilePaths([]string{"./testdata/docker-compose.test.yml"}))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 
 		t.Cleanup(func() {
 			require.NoError(t, c.Stop(context.Background()))
@@ -42,9 +40,7 @@ func TestCompose(t *testing.T) {
 
 	t.Run("using file bytes", func(t *testing.T) {
 		c, err := compose.New(compose.FileBytes(dockerCompose))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 
 		t.Cleanup(func() {
 			require.NoError(t, c.Stop(context.Background()))

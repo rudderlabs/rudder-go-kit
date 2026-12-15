@@ -19,15 +19,16 @@ const startTimeout = 2 * time.Minute
 func TestComposeTesting(t *testing.T) {
 	t.Parallel()
 
-	c := testcompose.New(t, compose.FilePaths([]string{"../testdata/docker-compose.test.yml"}))
-
-	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
-	defer cancel()
-
-	c.Start(ctx)
-
 	t.Run("test postgres", func(t *testing.T) {
 		t.Parallel()
+
+		// Bind TestingCompose to the subtest's T so failures call Fatalf on the subtest goroutine.
+		c := testcompose.New(t, compose.FilePaths([]string{"../testdata/docker-compose.test.yml"}))
+
+		ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
+		defer cancel()
+
+		c.Start(ctx)
 
 		port := c.Port("postgresDB", 5432)
 		require.NotEqual(t, 5432, port)

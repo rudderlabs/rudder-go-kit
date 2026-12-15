@@ -3,6 +3,7 @@ package compose
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,12 +14,13 @@ import (
 	"github.com/rudderlabs/rudder-go-kit/testhelper/rand"
 )
 
+const maxScannerTokenSize = 1024 * 1024
+
 type Compose struct {
-	file   File
-	names  map[string]string
-	ports  map[string]map[int]int
-	env    map[string]map[string]string
-	labels map[string]string
+	file  File
+	names map[string]string
+	ports map[string]map[int]int
+	env   map[string]map[string]string
 
 	name string
 }
@@ -30,8 +32,7 @@ type containerInfo struct {
 }
 
 type containerConfig struct {
-	Env    []string          `json:"Env"`
-	Labels map[string]string `json:"Labels"`
+	Env []string `json:"Env"`
 }
 
 // Publishers: {"URL":"","TargetPort":8123,"PublishedPort":0,"Protocol":"tcp"}
@@ -149,18 +150,10 @@ func (c *Compose) extractServiceInfo(ctx context.Context) error {
 		return err
 	}
 
-	c.names = make(map[string]string)
-	c.ports = make(map[string]map[int]int)
+	c.populateContainers(psInfo)
 
 	ids := make([]string, len(psInfo))
 	for i, info := range psInfo {
-		c.names[info.Service] = info.ID
-
-		p := make(map[int]int)
-		for _, pub := range info.Publishers {
-			p[pub.TargetPort] = pub.PublishedPort
-		}
-		c.ports[info.Service] = p
 		ids[i] = info.ID
 	}
 
@@ -169,29 +162,54 @@ func (c *Compose) extractServiceInfo(ctx context.Context) error {
 		return err
 	}
 
-	c.env = make(map[string]map[string]string)
+	return c.populateServiceInfo(psInfo, configs)
+}
 
+func (c *Compose) populateContainers(psInfo []containerInfo) {
+	c.names = make(map[string]string, len(psInfo))
+	c.ports = make(map[string]map[int]int, len(psInfo))
+	for _, info := range psInfo {
+		c.names[info.Service] = info.ID
+		c.ports[info.Service] = extractPorts(info.Publishers)
+	}
+}
+
+func (c *Compose) populateServiceInfo(psInfo []containerInfo, configs []containerConfig) error {
+	if len(configs) != len(psInfo) {
+		return fmt.Errorf("container config count mismatch: got %d, want %d", len(configs), len(psInfo))
+	}
+
+	c.env = make(map[string]map[string]string, len(configs))
 	for i, config := range configs {
-		c.env[psInfo[i].Service] = make(map[string]string)
-		for _, env := range config.Env {
-			s := strings.SplitN(env, "=", 2)
-			c.env[psInfo[i].Service][s[0]] = s[1]
-		}
-
-		for _, label := range config.Labels {
-			if after, ok := strings.CutPrefix(label, "compose-test-expose"); ok {
-				s := strings.SplitN(
-					after,
-					"=",
-					2,
-				)
-				c.labels[s[0]] = s[1]
-			}
-		}
-
+		c.env[psInfo[i].Service] = parseEnv(config.Env)
 	}
 
 	return nil
+}
+
+func extractPorts(publishers []publisher) map[int]int {
+	ports := make(map[int]int, len(publishers))
+	for _, pub := range publishers {
+		if pub.PublishedPort == 0 {
+			if _, ok := ports[pub.TargetPort]; ok {
+				continue
+			}
+		}
+		ports[pub.TargetPort] = pub.PublishedPort
+	}
+	return ports
+}
+
+func parseEnv(entries []string) map[string]string {
+	env := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		env[k] = v
+	}
+	return env
 }
 
 func (c *Compose) config(ctx context.Context, id ...string) ([]containerConfig, error) {
@@ -203,25 +221,22 @@ func (c *Compose) config(ctx context.Context, id ...string) ([]containerConfig, 
 
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env = os.Environ() // TODO: remove this
-	o, err := cmd.CombinedOutput()
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("docker inspect: stdout: %s, stderr: %s: %w", stdout.String(), stderr.String(), err)
+	}
+
+	configs, err := parseJSONLines[containerConfig](stdout.Bytes())
 	if err != nil {
-		return nil, fmt.Errorf("docker inspect: output: %s, err: %w", string(o), err)
-	}
-
-	var configs []containerConfig
-
-	if err = json.Unmarshal(o, &configs); err == nil {
-		return configs, nil
-	}
-
-	scanner := bufio.NewScanner(strings.NewReader(string(o)))
-	for scanner.Scan() {
-		var config containerConfig
-		if err = json.Unmarshal(scanner.Bytes(), &config); err != nil {
-			return nil, fmt.Errorf("docker inspect: unmarshal: config: %s, err: %w", scanner.Text(), err)
+		if stderr.Len() > 0 {
+			return nil, fmt.Errorf("docker inspect: stderr: %s, err: %w", stderr.String(), err)
 		}
-		configs = append(configs, config)
+		return nil, fmt.Errorf("docker inspect: %w", err)
 	}
+
 	return configs, nil
 }
 
@@ -230,27 +245,47 @@ func (c *Compose) ps(ctx context.Context) ([]containerInfo, error) {
 		ctx, "docker",
 		"compose",
 		"-p", c.name,
-
 		"ps",
 		"--format", "json",
 	)
-	o, err := cmd.CombinedOutput()
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("docker compose ps: stdout: %s, stderr: %s: %w", stdout.String(), stderr.String(), err)
+	}
+
+	infos, err := parseJSONLines[containerInfo](stdout.Bytes())
 	if err != nil {
-		return nil, fmt.Errorf("docker compose ps: output: %s, err: %w", string(o), err)
-	}
-
-	var infos []containerInfo
-	if err = json.Unmarshal(o, &infos); err == nil {
-		return infos, nil
-	}
-
-	scanner := bufio.NewScanner(strings.NewReader(string(o)))
-	for scanner.Scan() {
-		var info containerInfo
-		if err = json.Unmarshal(scanner.Bytes(), &info); err != nil {
-			return nil, fmt.Errorf("docker compose ps: unmarshal: info: %s, err: %w", scanner.Text(), err)
+		if stderr.Len() > 0 {
+			return nil, fmt.Errorf("docker compose ps: stderr: %s, err: %w", stderr.String(), err)
 		}
-		infos = append(infos, info)
+		return nil, fmt.Errorf("docker compose ps: %w", err)
 	}
+
 	return infos, nil
+}
+
+func parseJSONLines[T any](data []byte) ([]T, error) {
+	var items []T
+	if err := json.Unmarshal(data, &items); err == nil {
+		return items, nil
+	}
+
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	// Raise the default 64 KiB limit because container inspect/ps JSON lines can exceed it.
+	scanner.Buffer(make([]byte, bufio.MaxScanTokenSize), maxScannerTokenSize)
+	for scanner.Scan() {
+		var item T
+		if err := json.Unmarshal(scanner.Bytes(), &item); err != nil {
+			return nil, fmt.Errorf("unmarshal: %s, err: %w", scanner.Text(), err)
+		}
+		items = append(items, item)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan: %w", err)
+	}
+
+	return items, nil
 }
