@@ -30,13 +30,15 @@ func Setup(pool *dockertest.Pool, cln resource.Cleaner, opts ...Option) (*Resour
 	if c.network != nil {
 		networkID = c.network.ID
 	}
+	env := []string{"ALLOW_NONE_AUTHENTICATION=yes"}
+	if c.watchProgressNotifyInterval > 0 {
+		env = append(env, "ETCD_EXPERIMENTAL_WATCH_PROGRESS_NOTIFY_INTERVAL="+c.watchProgressNotifyInterval.String())
+	}
 	container, err := pool.RunWithOptions(&dockertest.RunOptions{
-		Repository: registry.ImagePath("bitnamilegacy/etcd"),
-		Tag:        "3.5",
-		NetworkID:  networkID,
-		Env: []string{
-			"ALLOW_NONE_AUTHENTICATION=yes",
-		},
+		Repository:   registry.ImagePath("bitnamilegacy/etcd"),
+		Tag:          "3.5",
+		NetworkID:    networkID,
+		Env:          env,
 		PortBindings: internal.IPv4PortBindings([]string{"2379"}, internal.WithBindIP(c.bindIP)),
 		Auth:         registry.AuthConfiguration(),
 	}, internal.DefaultHostConfig)

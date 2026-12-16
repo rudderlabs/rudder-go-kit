@@ -3,6 +3,9 @@ package etcdwatcher_test
 import (
 	"context"
 	"fmt"
+	"net"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +17,8 @@ import (
 
 	"github.com/rudderlabs/rudder-go-kit/etcdwatcher"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
+	"github.com/rudderlabs/rudder-go-kit/tcpproxy"
+	"github.com/rudderlabs/rudder-go-kit/testhelper"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/etcd"
 )
 
@@ -855,6 +860,82 @@ func TestLoadAndWatch_NoneMode_DeleteEventType(t *testing.T) {
 		require.False(t, ok, "Channel should be closed in NoneMode")
 	case <-time.After(2 * time.Second):
 		// Expected - no additional events
+	}
+}
+
+// TestLoadAndWatch_IdleWatchSurvivesCompaction verifies that an idle watch can be resumed after a reconnect, even if the
+// revision it started from has been compacted in the meantime.
+func TestLoadAndWatch_IdleWatchSurvivesCompaction(t *testing.T) {
+	pool, err := dockertest.NewPool("")
+	require.NoError(t, err)
+
+	resource, err := etcd.Setup(pool, t, etcd.WithWatchProgressNotifyInterval(time.Second))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	// The watcher connects through a proxy, so that it can be disconnected
+	proxyPort, err := testhelper.GetFreePort()
+	require.NoError(t, err)
+	proxyAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort))
+	startProxy := func() *tcpproxy.Proxy {
+		proxy := &tcpproxy.Proxy{LocalAddr: proxyAddr, RemoteAddr: strings.TrimPrefix(resource.Hosts[0], "http://")}
+		go proxy.Start(t)
+		return proxy
+	}
+	proxy := startProxy()
+	client, err := clientv3.New(clientv3.Config{Endpoints: []string{"http://" + proxyAddr}, DialTimeout: 5 * time.Second})
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+
+	const key = "/test/idle"
+	_, err = resource.Client.Put(ctx, key, "initial")
+	require.NoError(t, err)
+
+	watcher, err := etcdwatcher.NewBuilder[string](client, key).Build()
+	require.NoError(t, err)
+	initial, events, leave := watcher.LoadAndWatch(ctx)
+	defer leave()
+	require.NoError(t, initial.Error)
+	require.Len(t, initial.Events, 1)
+
+	// Unrelated writes move the store's revision forward, but not the watched key
+	var revision int64
+	for range 5 {
+		resp, err := resource.Client.Put(ctx, "/test/unrelated", "x")
+		require.NoError(t, err)
+		revision = resp.Header.Revision
+	}
+
+	// Wait for two rounds of progress notifications on the client's watch stream, so that the watcher got at least one
+	probeCtx, stopProbe := context.WithCancel(ctx)
+	defer stopProbe()
+	probe := client.Watch(probeCtx, "/test/probe", clientv3.WithProgressNotify())
+	for range 2 {
+		resp, ok := <-probe
+		require.True(t, ok, "the probe should be notified")
+		require.True(t, resp.IsProgressNotify())
+		require.GreaterOrEqual(t, resp.Header.Revision, revision)
+	}
+	stopProbe()
+
+	// Compact while the watcher is disconnected
+	proxy.Stop()
+	_, err = resource.Client.Compact(ctx, revision)
+	require.NoError(t, err)
+	_, err = resource.Client.Put(ctx, key, "missed")
+	require.NoError(t, err)
+	proxy = startProxy()
+	defer func() { proxy.Stop() }()
+
+	select {
+	case event, ok := <-events:
+		require.True(t, ok, "the watch should still be open")
+		require.NoError(t, event.Error)
+		require.Equal(t, "missed", event.Event.Value)
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for the event that was missed while disconnected")
 	}
 }
 
