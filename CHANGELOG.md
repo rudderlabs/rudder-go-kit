@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.91.2](https://github.com/rudderlabs/rudder-go-kit/compare/v0.91.1...v0.91.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* **ci:** skip private ECR testhelper packages in no-ECR tests and fix maxprocs watcher test leak ([#1345](https://github.com/rudderlabs/rudder-go-kit/issues/1345)) ([01efdb8](https://github.com/rudderlabs/rudder-go-kit/commit/01efdb88b94489d909fdce688aec9e16cd76318b))
+* idle etcd watches fail with "required revision has been compacted" after a reconnect ([#1344](https://github.com/rudderlabs/rudder-go-kit/issues/1344)) ([957e077](https://github.com/rudderlabs/rudder-go-kit/commit/957e077e156a19117c550ee6afba9c7405f0decb))
+
+
+### Miscellaneous
+
+* apply security best practices from step security ([#1343](https://github.com/rudderlabs/rudder-go-kit/issues/1343)) ([ca94f21](https://github.com/rudderlabs/rudder-go-kit/commit/ca94f217776847ac1e9f76536100cc223fd98630))
+* **deps:** bump github.com/hashicorp/golang-lru from 0.5.4 to 1.0.2 ([#1337](https://github.com/rudderlabs/rudder-go-kit/issues/1337)) ([3f71226](https://github.com/rudderlabs/rudder-go-kit/commit/3f71226f6473218ea199ac46834562893f716716))
+* **deps:** bump google-github-actions/release-please-action from 3.7.13 to 4.1.1 in the actions group across 1 directory ([#1341](https://github.com/rudderlabs/rudder-go-kit/issues/1341)) ([155e6d2](https://github.com/rudderlabs/rudder-go-kit/commit/155e6d2d16d3b693e7b9a50fca67a089b6291214))
+
 ## [0.91.1](https://github.com/rudderlabs/rudder-go-kit/compare/v0.91.0...v0.91.1) (2026-12-15)
 
 
