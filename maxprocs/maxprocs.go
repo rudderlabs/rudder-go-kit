@@ -174,6 +174,8 @@ func setWithConfig(c *config.Config, opts ...option) {
 }
 
 func watchFile(conf *conf, file string) {
+	defer signal.Stop(conf.stop)
+
 	log := conf.logger.Withn(logger.NewStringField("file", file))
 
 	watcher, err := fsnotify.NewWatcher()
