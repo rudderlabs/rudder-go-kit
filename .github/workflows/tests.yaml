@@ -200,4 +200,12 @@ jobs:
       - run: go version
       - run: go mod download
       - name: Test package [ ${{ matrix.package }} ]
-        run: make test package="${{ matrix.package }}"
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          if [[ "$PACKAGE" == "testhelper" ]]; then
+            # Skip testhelper packages that pull private ECR images when ECR auth is unavailable.
+            make test package="$PACKAGE" exclude="testhelper/docker/resource/(rudderauth|rudo)"
+          else
+            make test package="$PACKAGE"
+          fi
