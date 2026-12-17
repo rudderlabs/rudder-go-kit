@@ -21,8 +21,10 @@ import (
 	dc "github.com/ory/dockertest/v3/docker"
 	"github.com/segmentio/kafka-go"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/rudderlabs/rudder-go-kit/kafkaclient/testutil"
+	sshtesthelper "github.com/rudderlabs/rudder-go-kit/sqltunnels/tunnel/testhelper"
 	dockerKafka "github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/kafka"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/sshserver"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/keygen"
@@ -1159,6 +1161,120 @@ func TestCustomDialer(t *testing.T) {
 		require.NoError(t, err)
 		require.ErrorContains(t, c.Ping(ctx), errRefused.Error())
 		require.Equal(t, []string{sshHost}, dialed())
+	})
+}
+
+func TestSSHHostKeys(t *testing.T) {
+	ctx := context.Background()
+	privateKey, publicKey := sshtesthelper.SSHKeyPairs(t)
+	ed25519Key, ecdsaKey, rsaKey := sshtesthelper.HostKeys(t)
+	otherEd25519Key, _, _ := sshtesthelper.HostKeys(t)
+	sshPort := sshtesthelper.SSHServer(t, publicKey, sshtesthelper.WithHostKeys(ecdsaKey, ed25519Key, rsaKey))
+	sshHost := net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort))
+	broker := newTCPListener(t)
+
+	newClient := func(t *testing.T, hostKeys ...ssh.PublicKey) *Client {
+		t.Helper()
+		c, err := New("tcp", []string{broker}, Config{
+			SSHConfig: &SSHConfig{
+				User:       "user",
+				Host:       sshHost,
+				PrivateKey: string(privateKey),
+				HostKeys:   hostKeys,
+			},
+		})
+		require.NoError(t, err)
+		return c
+	}
+
+	for name, key := range map[string]ssh.Signer{"ed25519": ed25519Key, "ecdsa": ecdsaKey, "rsa": rsaKey} {
+		t.Run("server key "+name+" connects", func(t *testing.T) {
+			require.NoError(t, newClient(t, key.PublicKey()).Ping(ctx))
+		})
+	}
+
+	t.Run("key the server does not hold fails", func(t *testing.T) {
+		require.ErrorContains(t, newClient(t, otherEd25519Key.PublicKey()).Ping(ctx), "not an accepted host key")
+	})
+
+	t.Run("no keys accepts any host key", func(t *testing.T) {
+		require.NoError(t, newClient(t).Ping(ctx))
+	})
+}
+
+func TestSSHConnectionsClosed(t *testing.T) {
+	ctx := context.Background()
+	privateKey, publicKey := sshtesthelper.SSHKeyPairs(t)
+
+	// newClient returns a client that tunnels to broker through its own SSH server, and the number of connections
+	// that server holds open.
+	newClient := func(t *testing.T, broker string) (*Client, *atomic.Int64) {
+		t.Helper()
+		var openConns atomic.Int64
+		sshPort := sshtesthelper.SSHServer(t, publicKey, sshtesthelper.WithOpenConns(&openConns))
+		c, err := New("tcp", []string{broker}, Config{
+			SSHConfig: &SSHConfig{
+				User:       "user",
+				Host:       net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)),
+				PrivateKey: string(privateKey),
+			},
+		})
+		require.NoError(t, err)
+		return c, &openConns
+	}
+	requireAllClosed := func(t *testing.T, openConns *atomic.Int64) {
+		t.Helper()
+		require.Eventually(t, func() bool { return openConns.Load() == 0 }, 5*time.Second, 10*time.Millisecond,
+			"SSH connections left open")
+	}
+
+	t.Run("closing the connection closes the SSH connection", func(t *testing.T) {
+		// The broker keeps connections open, so that Close is the first to close the forwarded channel.
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = l.Close() })
+		go func() {
+			var conns []net.Conn
+			defer func() {
+				for _, conn := range conns {
+					_ = conn.Close()
+				}
+			}()
+			for {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				conns = append(conns, conn)
+			}
+		}()
+		broker := l.Addr().String()
+		c, openConns := newClient(t, broker)
+
+		conn, err := c.dialer.DialFunc(ctx, "tcp", broker)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, openConns.Load())
+
+		require.NoError(t, conn.Close())
+		requireAllClosed(t, openConns)
+		require.NoError(t, conn.Close(), "closing twice")
+	})
+
+	t.Run("ping closes the SSH connection", func(t *testing.T) {
+		c, openConns := newClient(t, newTCPListener(t))
+		require.NoError(t, c.Ping(ctx))
+		requireAllClosed(t, openConns)
+	})
+
+	t.Run("failed dial over SSH closes the SSH connection", func(t *testing.T) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		unreachable := l.Addr().String()
+		require.NoError(t, l.Close())
+
+		c, openConns := newClient(t, unreachable)
+		require.ErrorContains(t, c.Ping(ctx), "over SSH")
+		requireAllClosed(t, openConns)
 	})
 }
 

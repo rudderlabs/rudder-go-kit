@@ -383,6 +383,8 @@ func TestSetWithConfig_FileWatcherWithChanges(t *testing.T) {
 	cfg.Set("RequestsFile", requestsFile)
 	cfg.Set("Watch", true)
 
+	stop := make(chan os.Signal, 1)
+
 	// Expected after file update: min(ceil(2.0 * 1.5), numCPU) = min(3, numCPU)
 	numCPU := runtime.NumCPU()
 	expectedAfterUpdate := min(numCPU, 3)
@@ -398,6 +400,9 @@ func TestSetWithConfig_FileWatcherWithChanges(t *testing.T) {
 		logger.NewStringField("file", requestsFile),
 	).Times(1)
 	mockLog.EXPECT().Withn(logger.NewStringField("file", requestsFile)).Return(mockLog).Times(1)
+
+	updated := make(chan struct{})
+	updatedOnce := sync.Once{}
 	mockLog.EXPECT().Infon(
 		"GOMAXPROCS has been configured", // 2nd call is for the watcher
 		logger.NewFloatField("cpuRequests", 2),
@@ -406,14 +411,33 @@ func TestSetWithConfig_FileWatcherWithChanges(t *testing.T) {
 		logger.NewIntField("maxProcs", int64(numCPU)),
 		logger.NewIntField("result", int64(expectedAfterUpdate)),
 		logger.NewIntField("GOMAXPROCS", int64(expectedAfterUpdate)),
-	).MinTimes(1)
+	).Do(func(_ string, _ ...logger.Field) {
+		updatedOnce.Do(func() {
+			close(updated)
+		})
+	}).MinTimes(1)
 
 	watcherIsSetup := make(chan struct{})
 	mockLog.EXPECT().Debugn("Watching file for changes").Do(func(_ string, _ ...logger.Field) {
 		close(watcherIsSetup)
 	}).Times(1)
+	mockLog.EXPECT().Infon("Received signal, stopping file watcher").Times(1)
 
-	setWithConfig(cfg, withLogger(mockLog))
+	watcherStopped := make(chan struct{})
+	mockLog.EXPECT().Debugn("Stopped watching file for changes").Do(func(_ string, _ ...logger.Field) {
+		close(watcherStopped)
+	}).Times(1)
+
+	setWithConfig(cfg, withLogger(mockLog), withStopFileWatcher(stop))
+	defer func() {
+		stop <- os.Interrupt
+		select {
+		case <-watcherStopped:
+		case <-time.After(5 * time.Second):
+			t.Errorf("File watcher did not stop within 5 seconds")
+		}
+	}()
+
 	initialProcs := runtime.GOMAXPROCS(0)
 	require.Equal(t, 2, initialProcs) // 1000m * 1.5 = 1.5 → ceil = 2
 
@@ -424,9 +448,12 @@ func TestSetWithConfig_FileWatcherWithChanges(t *testing.T) {
 		t.Fatalf("File watcher was not setup within 5 seconds")
 	}
 	require.NoError(t, os.WriteFile(requestsFile, []byte("2000"), 0o644))
-	require.Eventually(t, func() bool {
-		return runtime.GOMAXPROCS(0) == expectedAfterUpdate // 2000m * 1.5 = 3.0 → ceil = 3 (or capped at numCPU)
-	}, 5*time.Second, 1*time.Second)
+	select {
+	case <-updated:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("GOMAXPROCS update was not logged within 5 seconds")
+	}
+	require.Equal(t, expectedAfterUpdate, runtime.GOMAXPROCS(0)) // 2000m * 1.5 = 3.0 → ceil = 3 (or capped at numCPU)
 }
 
 func TestSetWithConfig_FileWatcherWithSignal(t *testing.T) {
@@ -601,6 +628,8 @@ func TestSetWithConfig_FileWatcherWithZeroValue(t *testing.T) {
 	cfg.Set("RequestsFile", requestsFile)
 	cfg.Set("Watch", true)
 
+	stop := make(chan os.Signal, 1)
+
 	numCPU := runtime.NumCPU()
 
 	mockLog := requireLoggerInfo(t, 1, 1, 1.5, int64(numCPU), 2)
@@ -619,7 +648,12 @@ func TestSetWithConfig_FileWatcherWithZeroValue(t *testing.T) {
 	mockLog.EXPECT().Debugn("Watching file for changes").Do(func(_ string, _ ...logger.Field) {
 		close(watcherIsSetup)
 	}).Times(1)
-	mockLog.EXPECT().Debugn("Stopped watching file for changes").MaxTimes(1)
+	mockLog.EXPECT().Infon("Received signal, stopping file watcher").Times(1)
+
+	watcherStopped := make(chan struct{})
+	mockLog.EXPECT().Debugn("Stopped watching file for changes").Do(func(_ string, _ ...logger.Field) {
+		close(watcherStopped)
+	}).Times(1)
 
 	zeroValueWarning := make(chan struct{})
 	zeroValueWarningOnce := sync.Once{}
@@ -629,7 +663,16 @@ func TestSetWithConfig_FileWatcherWithZeroValue(t *testing.T) {
 		})
 	}).MinTimes(1)
 
-	setWithConfig(cfg, withLogger(mockLog))
+	setWithConfig(cfg, withLogger(mockLog), withStopFileWatcher(stop))
+	defer func() {
+		stop <- os.Interrupt
+		select {
+		case <-watcherStopped:
+		case <-time.After(5 * time.Second):
+			t.Errorf("File watcher did not stop within 5 seconds")
+		}
+	}()
+
 	initialProcs := runtime.GOMAXPROCS(0)
 	require.Equal(t, 2, initialProcs) // 1000m * 1.5 = 1.5 → ceil = 2
 

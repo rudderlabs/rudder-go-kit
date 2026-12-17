@@ -233,6 +233,9 @@ func (w *Watcher[T]) watch(ctx context.Context, initialEvents []*Event[T], event
 	// Prepare watch options
 	opts := []clientv3.OpOption{
 		clientv3.WithRev(revision + 1),
+		// The client resumes a watch after a reconnect from the last revision it has seen. Without progress notifications
+		// an idle watch stays at its initial revision, which may have been compacted by then.
+		clientv3.WithProgressNotify(),
 	}
 	if w.config.isPrefix {
 		opts = append(opts, clientv3.WithPrefix())
