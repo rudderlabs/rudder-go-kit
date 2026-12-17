@@ -1164,50 +1164,41 @@ func TestCustomDialer(t *testing.T) {
 	})
 }
 
-func TestSSHHostKeyCallback(t *testing.T) {
+func TestSSHHostKeys(t *testing.T) {
 	ctx := context.Background()
 	privateKey, publicKey := sshtesthelper.SSHKeyPairs(t)
-	sshHost := net.JoinHostPort("127.0.0.1", strconv.Itoa(sshtesthelper.SSHServer(t, publicKey)))
+	ed25519Key, ecdsaKey, rsaKey := sshtesthelper.HostKeys(t)
+	otherEd25519Key, _, _ := sshtesthelper.HostKeys(t)
+	sshPort := sshtesthelper.SSHServer(t, publicKey, sshtesthelper.WithHostKeys(ecdsaKey, ed25519Key, rsaKey))
+	sshHost := net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort))
 	broker := newTCPListener(t)
 
-	newClient := func(t *testing.T, hostKeyCallback ssh.HostKeyCallback) *Client {
+	newClient := func(t *testing.T, hostKeys ...ssh.PublicKey) *Client {
 		t.Helper()
 		c, err := New("tcp", []string{broker}, Config{
 			SSHConfig: &SSHConfig{
-				User:            "user",
-				Host:            sshHost,
-				PrivateKey:      string(privateKey),
-				HostKeyCallback: hostKeyCallback,
+				User:       "user",
+				Host:       sshHost,
+				PrivateKey: string(privateKey),
+				HostKeys:   hostKeys,
 			},
 		})
 		require.NoError(t, err)
 		return c
 	}
 
-	t.Run("rejecting callback fails the client", func(t *testing.T) {
-		hostKeyErr := errors.New("untrusted host key")
-		var called atomic.Bool
-		c := newClient(t, func(string, net.Addr, ssh.PublicKey) error {
-			called.Store(true)
-			return hostKeyErr
+	for name, key := range map[string]ssh.Signer{"ed25519": ed25519Key, "ecdsa": ecdsaKey, "rsa": rsaKey} {
+		t.Run("server key "+name+" connects", func(t *testing.T) {
+			require.NoError(t, newClient(t, key.PublicKey()).Ping(ctx))
 		})
-		require.ErrorIs(t, c.Ping(ctx), hostKeyErr)
-		require.True(t, called.Load())
+	}
+
+	t.Run("key the server does not hold fails", func(t *testing.T) {
+		require.ErrorContains(t, newClient(t, otherEd25519Key.PublicKey()).Ping(ctx), "not an accepted host key")
 	})
 
-	t.Run("accepting callback connects", func(t *testing.T) {
-		var called atomic.Bool
-		c := newClient(t, func(_ string, _ net.Addr, key ssh.PublicKey) error {
-			called.Store(key != nil)
-			return nil
-		})
-		require.NoError(t, c.Ping(ctx))
-		require.True(t, called.Load())
-	})
-
-	t.Run("nil callback accepts any host key", func(t *testing.T) {
-		c := newClient(t, nil)
-		require.NoError(t, c.Ping(ctx))
+	t.Run("no keys accepts any host key", func(t *testing.T) {
+		require.NoError(t, newClient(t).Ping(ctx))
 	})
 }
 

@@ -21,6 +21,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/rudderlabs/rudder-go-kit/sftp/mock_sftp"
+	sshtesthelper "github.com/rudderlabs/rudder-go-kit/sqltunnels/tunnel/testhelper"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/sshserver"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/keygen"
 )
@@ -122,39 +123,57 @@ func TestSSHClientConfig(t *testing.T) {
 			}
 		})
 	}
+}
 
-	t.Run("HostKeyCallback", func(t *testing.T) {
-		signer, err := ssh.ParsePrivateKey(privateKey)
-		require.NoError(t, err)
-		hostKey := signer.PublicKey()
-		remote := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 22}
+func TestSSHHostKeys(t *testing.T) {
+	privateKey, publicKey := sshtesthelper.SSHKeyPairs(t)
+	ed25519Key, ecdsaKey, rsaKey := sshtesthelper.HostKeys(t)
+	otherEd25519Key, _, _ := sshtesthelper.HostKeys(t)
+	sshPort := sshtesthelper.SSHServer(t, publicKey, sshtesthelper.WithHostKeys(ecdsaKey, ed25519Key, rsaKey))
 
-		newConfig := func(hostKeyCallback ssh.HostKeyCallback) *SSHConfig {
-			return &SSHConfig{
-				HostName:        "someHostName",
-				Port:            22,
-				User:            "someUser",
-				AuthMethod:      KeyAuth,
-				PrivateKey:      string(privateKey),
-				HostKeyCallback: hostKeyCallback,
-			}
+	dial := func(hostKeys ...ssh.PublicKey) error {
+		client, err := newSSHClient(&SSHConfig{
+			HostName:   "127.0.0.1",
+			Port:       sshPort,
+			User:       "user",
+			AuthMethod: KeyAuth,
+			PrivateKey: string(privateKey),
+			HostKeys:   hostKeys,
+		})
+		if err != nil {
+			return err
 		}
+		return client.Close()
+	}
 
-		t.Run("supplied callback is used", func(t *testing.T) {
-			hostKeyErr := errors.New("untrusted host key")
-			sshConfig, err := sshClientConfig(newConfig(func(string, net.Addr, ssh.PublicKey) error {
-				return hostKeyErr
-			}))
-			require.NoError(t, err)
-			require.ErrorIs(t, sshConfig.HostKeyCallback("someHostName:22", remote, hostKey), hostKeyErr)
+	for name, key := range map[string]ssh.Signer{"ed25519": ed25519Key, "ecdsa": ecdsaKey, "rsa": rsaKey} {
+		t.Run("server key "+name+" connects", func(t *testing.T) {
+			require.NoError(t, dial(key.PublicKey()))
 		})
+	}
 
-		t.Run("nil callback accepts any host key", func(t *testing.T) {
-			sshConfig, err := sshClientConfig(newConfig(nil))
-			require.NoError(t, err)
-			require.NotNil(t, sshConfig.HostKeyCallback)
-			require.NoError(t, sshConfig.HostKeyCallback("someHostName:22", remote, hostKey))
+	t.Run("key the server does not hold fails", func(t *testing.T) {
+		require.ErrorContains(t, dial(otherEd25519Key.PublicKey()), "not an accepted host key")
+	})
+
+	t.Run("no keys accepts any host key", func(t *testing.T) {
+		require.NoError(t, dial())
+	})
+
+	t.Run("rsa key on a server that signs only with ssh-rsa connects", func(t *testing.T) {
+		sha1Key, err := ssh.NewSignerWithAlgorithms(rsaKey.(ssh.AlgorithmSigner), []string{ssh.KeyAlgoRSA})
+		require.NoError(t, err)
+		port := sshtesthelper.SSHServer(t, publicKey, sshtesthelper.WithHostKeys(sha1Key))
+		client, err := newSSHClient(&SSHConfig{
+			HostName:   "127.0.0.1",
+			Port:       port,
+			User:       "user",
+			AuthMethod: KeyAuth,
+			PrivateKey: string(privateKey),
+			HostKeys:   []ssh.PublicKey{rsaKey.PublicKey()},
 		})
+		require.NoError(t, err)
+		require.NoError(t, client.Close())
 	})
 }
 

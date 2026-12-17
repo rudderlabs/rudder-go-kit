@@ -9,6 +9,8 @@ import (
 
 	"github.com/segmentio/kafka-go"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/rudderlabs/rudder-go-kit/internal/sshhostkey"
 )
 
 // Logger specifies a logger used to report internal changes within the consumer
@@ -76,16 +78,13 @@ func New(network string, addresses []string, conf Config) (*Client, error) {
 			return nil, fmt.Errorf("cannot parse SSH private key: %w", err)
 		}
 
-		hostKeyCallback := conf.SSHConfig.HostKeyCallback
-		if hostKeyCallback == nil {
-			hostKeyCallback = ssh.InsecureIgnoreHostKey() // skipcq: GSC-G106
-		}
-
+		hostKeyCallback, hostKeyAlgorithms := sshhostkey.Config(conf.SSHConfig.HostKeys)
 		sshConfig := &ssh.ClientConfig{
-			User:            conf.SSHConfig.User,
-			Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
-			Timeout:         conf.DialTimeout,
-			HostKeyCallback: hostKeyCallback,
+			User:              conf.SSHConfig.User,
+			Auth:              []ssh.AuthMethod{ssh.PublicKeys(signer)},
+			Timeout:           conf.DialTimeout,
+			HostKeyCallback:   hostKeyCallback,
+			HostKeyAlgorithms: hostKeyAlgorithms,
 		}
 
 		dialer.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {

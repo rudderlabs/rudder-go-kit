@@ -64,11 +64,9 @@ type Config struct {
 type SSHConfig struct {
 	User, Host, PrivateKey string
 
-	// HostKeyCallback verifies the SSH server host key during the handshake.
-	// When nil, verification is skipped via ssh.InsecureIgnoreHostKey for
-	// backwards compatibility, which leaves connections open to
-	// man-in-the-middle attacks.
-	HostKeyCallback ssh.HostKeyCallback `json:"-"`
+	// HostKeys are the SSH server's accepted host keys. The handshake fails unless the server presents one of them.
+	// When empty, any host key is accepted, which leaves connections open to man-in-the-middle attacks.
+	HostKeys []ssh.PublicKey `json:"-"`
 }
 
 func (c *Config) defaults() {
