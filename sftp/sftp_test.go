@@ -18,8 +18,10 @@ import (
 	"github.com/pkg/sftp"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/rudderlabs/rudder-go-kit/sftp/mock_sftp"
+	sshtesthelper "github.com/rudderlabs/rudder-go-kit/sqltunnels/tunnel/testhelper"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/sshserver"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/keygen"
 )
@@ -121,6 +123,58 @@ func TestSSHClientConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSSHHostKeys(t *testing.T) {
+	privateKey, publicKey := sshtesthelper.SSHKeyPairs(t)
+	ed25519Key, ecdsaKey, rsaKey := sshtesthelper.HostKeys(t)
+	otherEd25519Key, _, _ := sshtesthelper.HostKeys(t)
+	sshPort := sshtesthelper.SSHServer(t, publicKey, sshtesthelper.WithHostKeys(ecdsaKey, ed25519Key, rsaKey))
+
+	dial := func(hostKeys ...ssh.PublicKey) error {
+		client, err := newSSHClient(&SSHConfig{
+			HostName:   "127.0.0.1",
+			Port:       sshPort,
+			User:       "user",
+			AuthMethod: KeyAuth,
+			PrivateKey: string(privateKey),
+			HostKeys:   hostKeys,
+		})
+		if err != nil {
+			return err
+		}
+		return client.Close()
+	}
+
+	for name, key := range map[string]ssh.Signer{"ed25519": ed25519Key, "ecdsa": ecdsaKey, "rsa": rsaKey} {
+		t.Run("server key "+name+" connects", func(t *testing.T) {
+			require.NoError(t, dial(key.PublicKey()))
+		})
+	}
+
+	t.Run("key the server does not hold fails", func(t *testing.T) {
+		require.ErrorContains(t, dial(otherEd25519Key.PublicKey()), "not an accepted host key")
+	})
+
+	t.Run("no keys accepts any host key", func(t *testing.T) {
+		require.NoError(t, dial())
+	})
+
+	t.Run("rsa key on a server that signs only with ssh-rsa connects", func(t *testing.T) {
+		sha1Key, err := ssh.NewSignerWithAlgorithms(rsaKey.(ssh.AlgorithmSigner), []string{ssh.KeyAlgoRSA})
+		require.NoError(t, err)
+		port := sshtesthelper.SSHServer(t, publicKey, sshtesthelper.WithHostKeys(sha1Key))
+		client, err := newSSHClient(&SSHConfig{
+			HostName:   "127.0.0.1",
+			Port:       port,
+			User:       "user",
+			AuthMethod: KeyAuth,
+			PrivateKey: string(privateKey),
+			HostKeys:   []ssh.PublicKey{rsaKey.PublicKey()},
+		})
+		require.NoError(t, err)
+		require.NoError(t, client.Close())
+	})
 }
 
 func TestUploadWithRetry(t *testing.T) {

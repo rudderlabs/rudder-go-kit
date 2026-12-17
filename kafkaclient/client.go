@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/segmentio/kafka-go"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/rudderlabs/rudder-go-kit/internal/sshhostkey"
 )
 
 // Logger specifies a logger used to report internal changes within the consumer
@@ -75,11 +78,13 @@ func New(network string, addresses []string, conf Config) (*Client, error) {
 			return nil, fmt.Errorf("cannot parse SSH private key: %w", err)
 		}
 
+		hostKeyCallback, hostKeyAlgorithms := sshhostkey.Config(conf.SSHConfig.HostKeys)
 		sshConfig := &ssh.ClientConfig{
-			User:            conf.SSHConfig.User,
-			Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
-			Timeout:         conf.DialTimeout,
-			HostKeyCallback: ssh.InsecureIgnoreHostKey(), // skipcq: GSC-G106
+			User:              conf.SSHConfig.User,
+			Auth:              []ssh.AuthMethod{ssh.PublicKeys(signer)},
+			Timeout:           conf.DialTimeout,
+			HostKeyCallback:   hostKeyCallback,
+			HostKeyAlgorithms: hostKeyAlgorithms,
 		}
 
 		dialer.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -90,11 +95,12 @@ func New(network string, addresses []string, conf Config) (*Client, error) {
 
 			conn, err := sshClient.Dial(network, address)
 			if err != nil {
+				_ = sshClient.Close()
 				return nil, fmt.Errorf(
 					"cannot dial address %q over SSH (host %q): %w", address, conf.SSHConfig.Host, err,
 				)
 			}
-			return conn, nil
+			return &sshConn{Conn: conn, client: sshClient}, nil
 		}
 	}
 
@@ -183,4 +189,20 @@ func dialSSH(ctx context.Context, d *net.Dialer, addr string, config *ssh.Client
 		return nil, err
 	}
 	return ssh.NewClient(c, chans, reqs), nil
+}
+
+// sshConn is a connection forwarded through an SSH client that serves this connection only.
+type sshConn struct {
+	net.Conn
+	client *ssh.Client
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// Close closes the SSH client, which also closes the forwarded connection. Closing the forwarded connection first
+// can block behind a pending write when the SSH host stops responding.
+func (c *sshConn) Close() error {
+	c.closeOnce.Do(func() { c.closeErr = c.client.Close() })
+	return c.closeErr
 }

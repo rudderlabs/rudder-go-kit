@@ -11,6 +11,8 @@ import (
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/rudderlabs/rudder-go-kit/internal/sshhostkey"
 )
 
 // SSHConfig represents the configuration for SSH connection
@@ -24,6 +26,10 @@ type SSHConfig struct {
 	DialTimeout time.Duration
 	// Dialer opens the TCP connection to the SSH host. When nil, a default dialer with DialTimeout is used.
 	Dialer *net.Dialer
+
+	// HostKeys are the SSH server's accepted host keys. The handshake fails unless the server presents one of them.
+	// When empty, any host key is accepted, which leaves connections open to man-in-the-middle attacks.
+	HostKeys []ssh.PublicKey `json:"-"`
 }
 
 // sshClientConfig constructs an SSH client configuration based on the provided SSHConfig.
@@ -59,11 +65,13 @@ func sshClientConfig(config *SSHConfig) (*ssh.ClientConfig, error) {
 		return nil, errors.New("unsupported authentication method")
 	}
 
+	hostKeyCallback, hostKeyAlgorithms := sshhostkey.Config(config.HostKeys)
 	sshConfig := &ssh.ClientConfig{
-		User:            config.User,
-		Auth:            []ssh.AuthMethod{authMethods},
-		Timeout:         config.DialTimeout,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		User:              config.User,
+		Auth:              []ssh.AuthMethod{authMethods},
+		Timeout:           config.DialTimeout,
+		HostKeyCallback:   hostKeyCallback,
+		HostKeyAlgorithms: hostKeyAlgorithms,
 	}
 
 	return sshConfig, nil

@@ -10,6 +10,7 @@ import (
 	"github.com/segmentio/kafka-go/sasl"
 	"github.com/segmentio/kafka-go/sasl/plain"
 	"github.com/segmentio/kafka-go/sasl/scram"
+	"golang.org/x/crypto/ssh"
 )
 
 type ScramHashGenerator uint8
@@ -62,6 +63,10 @@ type Config struct {
 
 type SSHConfig struct {
 	User, Host, PrivateKey string
+
+	// HostKeys are the SSH server's accepted host keys. The handshake fails unless the server presents one of them.
+	// When empty, any host key is accepted, which leaves connections open to man-in-the-middle attacks.
+	HostKeys []ssh.PublicKey `json:"-"`
 }
 
 func (c *Config) defaults() {
