@@ -24,6 +24,12 @@ type SSHConfig struct {
 	DialTimeout time.Duration
 	// Dialer opens the TCP connection to the SSH host. When nil, a default dialer with DialTimeout is used.
 	Dialer *net.Dialer
+
+	// HostKeyCallback verifies the SSH server host key during the handshake.
+	// When nil, verification is skipped via ssh.InsecureIgnoreHostKey for
+	// backwards compatibility, which leaves connections open to
+	// man-in-the-middle attacks.
+	HostKeyCallback ssh.HostKeyCallback `json:"-"`
 }
 
 // sshClientConfig constructs an SSH client configuration based on the provided SSHConfig.
@@ -59,11 +65,16 @@ func sshClientConfig(config *SSHConfig) (*ssh.ClientConfig, error) {
 		return nil, errors.New("unsupported authentication method")
 	}
 
+	hostKeyCallback := config.HostKeyCallback
+	if hostKeyCallback == nil {
+		hostKeyCallback = ssh.InsecureIgnoreHostKey()
+	}
+
 	sshConfig := &ssh.ClientConfig{
 		User:            config.User,
 		Auth:            []ssh.AuthMethod{authMethods},
 		Timeout:         config.DialTimeout,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCallback,
 	}
 
 	return sshConfig, nil

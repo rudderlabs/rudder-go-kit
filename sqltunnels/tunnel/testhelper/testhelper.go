@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	sshx "github.com/gliderlabs/ssh"
@@ -22,7 +24,31 @@ func SSHKeyPairs(t *testing.T) ([]byte, []byte) {
 	return []byte(privateKey), []byte(publicKey)
 }
 
-func SSHServer(t *testing.T, publicAuthorizedKey []byte) int {
+// Option configures the SSH server started by SSHServer.
+type Option func(*sshx.Server)
+
+// WithOpenConns keeps n equal to the number of client connections the SSH server holds open.
+func WithOpenConns(n *atomic.Int64) Option {
+	return func(s *sshx.Server) {
+		s.ConnCallback = func(_ sshx.Context, conn net.Conn) net.Conn {
+			n.Add(1)
+			return &countedConn{Conn: conn, n: n}
+		}
+	}
+}
+
+type countedConn struct {
+	net.Conn
+	n         *atomic.Int64
+	closeOnce sync.Once
+}
+
+func (c *countedConn) Close() error {
+	c.closeOnce.Do(func() { c.n.Add(-1) })
+	return c.Conn.Close()
+}
+
+func SSHServer(t *testing.T, publicAuthorizedKey []byte, opts ...Option) int {
 	t.Helper()
 
 	publicKey, _, _, _, err := sshx.ParseAuthorizedKey(publicAuthorizedKey)
@@ -54,6 +80,10 @@ func SSHServer(t *testing.T, publicAuthorizedKey []byte) int {
 		PublicKeyHandler: func(ctx sshx.Context, key sshx.PublicKey) bool {
 			return sshx.KeysEqual(key, publicKey)
 		},
+	}
+
+	for _, opt := range opts {
+		opt(&server)
 	}
 
 	served := make(chan error, 1)

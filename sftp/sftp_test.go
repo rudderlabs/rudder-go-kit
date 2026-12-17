@@ -18,6 +18,7 @@ import (
 	"github.com/pkg/sftp"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/rudderlabs/rudder-go-kit/sftp/mock_sftp"
 	"github.com/rudderlabs/rudder-go-kit/testhelper/docker/resource/sshserver"
@@ -121,6 +122,40 @@ func TestSSHClientConfig(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("HostKeyCallback", func(t *testing.T) {
+		signer, err := ssh.ParsePrivateKey(privateKey)
+		require.NoError(t, err)
+		hostKey := signer.PublicKey()
+		remote := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 22}
+
+		newConfig := func(hostKeyCallback ssh.HostKeyCallback) *SSHConfig {
+			return &SSHConfig{
+				HostName:        "someHostName",
+				Port:            22,
+				User:            "someUser",
+				AuthMethod:      KeyAuth,
+				PrivateKey:      string(privateKey),
+				HostKeyCallback: hostKeyCallback,
+			}
+		}
+
+		t.Run("supplied callback is used", func(t *testing.T) {
+			hostKeyErr := errors.New("untrusted host key")
+			sshConfig, err := sshClientConfig(newConfig(func(string, net.Addr, ssh.PublicKey) error {
+				return hostKeyErr
+			}))
+			require.NoError(t, err)
+			require.ErrorIs(t, sshConfig.HostKeyCallback("someHostName:22", remote, hostKey), hostKeyErr)
+		})
+
+		t.Run("nil callback accepts any host key", func(t *testing.T) {
+			sshConfig, err := sshClientConfig(newConfig(nil))
+			require.NoError(t, err)
+			require.NotNil(t, sshConfig.HostKeyCallback)
+			require.NoError(t, sshConfig.HostKeyCallback("someHostName:22", remote, hostKey))
+		})
+	})
 }
 
 func TestUploadWithRetry(t *testing.T) {

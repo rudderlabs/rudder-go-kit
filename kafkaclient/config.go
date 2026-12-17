@@ -10,6 +10,7 @@ import (
 	"github.com/segmentio/kafka-go/sasl"
 	"github.com/segmentio/kafka-go/sasl/plain"
 	"github.com/segmentio/kafka-go/sasl/scram"
+	"golang.org/x/crypto/ssh"
 )
 
 type ScramHashGenerator uint8
@@ -62,6 +63,12 @@ type Config struct {
 
 type SSHConfig struct {
 	User, Host, PrivateKey string
+
+	// HostKeyCallback verifies the SSH server host key during the handshake.
+	// When nil, verification is skipped via ssh.InsecureIgnoreHostKey for
+	// backwards compatibility, which leaves connections open to
+	// man-in-the-middle attacks.
+	HostKeyCallback ssh.HostKeyCallback `json:"-"`
 }
 
 func (c *Config) defaults() {
