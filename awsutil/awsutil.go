@@ -71,9 +71,6 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 	if config == nil {
 		return zero, errors.New("awsutil: SessionConfig cannot be nil")
 	}
-	if config.SessionPolicy != "" && !config.RoleBasedAuth && hasStaticKeys(config) {
-		return zero, ErrSessionPolicyNotApplied
-	}
 
 	httpClient := configureHTTPClient(config)
 	share := shareCredentials(config)
@@ -118,8 +115,8 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 	if err != nil {
 		return zero, fmt.Errorf("awsutil: failed to load AWS config: %w", err)
 	}
-	// Without a role or static keys the SDK default chain decides where the credentials come from. It prefers
-	// e.g. access keys in the environment to IRSA, and only the IRSA provider takes the policy.
+	// Without a role, only the IRSA provider takes the policy. Static keys do not, nor do other sources of the SDK
+	// default chain, which prefers e.g. access keys in the environment to IRSA.
 	if config.SessionPolicy != "" && !config.RoleBasedAuth &&
 		!aws.IsCredentialsProvider(cfg.Credentials, (*stscreds.WebIdentityRoleProvider)(nil)) {
 		return zero, ErrSessionPolicyNotApplied
