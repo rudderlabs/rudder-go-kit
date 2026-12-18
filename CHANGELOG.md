@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.92.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.91.2...v0.92.0) (2026-12-18)
+
+
+### Features
+
+* allow verifying the ssh host key in the kafka and sftp clients ([#1349](https://github.com/rudderlabs/rudder-go-kit/issues/1349)) ([3201527](https://github.com/rudderlabs/rudder-go-kit/commit/320152740f93e2245237ddcd83c5c7a6fc806250))
+* support a session policy on IRSA and assumed-role credentials ([#1350](https://github.com/rudderlabs/rudder-go-kit/issues/1350)) ([21afe10](https://github.com/rudderlabs/rudder-go-kit/commit/21afe108ab018f9b8b9b71bf3e6b614d2a890df5))
+
+
+### Miscellaneous
+
+* **ci:** remove the prerelease workflow ([#1347](https://github.com/rudderlabs/rudder-go-kit/issues/1347)) ([4000a94](https://github.com/rudderlabs/rudder-go-kit/commit/4000a944cead90219253e9fec4e386481d04ac2a))
+
 ## [0.91.2](https://github.com/rudderlabs/rudder-go-kit/compare/v0.91.1...v0.91.2) (2026-12-16)
 
 
