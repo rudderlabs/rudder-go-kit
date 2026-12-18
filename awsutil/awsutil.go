@@ -43,7 +43,18 @@ type SessionConfig struct {
 	// FreshCredentials skips the process-wide shared credentials, for callers that hand credentials to another
 	// system (e.g. a warehouse COPY) and need their full lifetime. Set in code only, never from destination config.
 	FreshCredentials bool `mapstructure:"-"`
+	// SessionPolicy is an IAM policy document that limits the credentials of the config to what both it and the
+	// identity's own policies allow. It is passed to the STS call that issues them: the IRSA web identity exchange,
+	// or AssumeRole for role-based auth. Credentials of a config with a SessionPolicy are never shared.
+	// CreateAWSConfig fails with ErrSessionPolicyNotApplied when the credentials do not come from such a call
+	// (e.g. static keys), because returning them would hand out more than the policy allows.
+	// Set in code only, never from destination config.
+	SessionPolicy string `mapstructure:"-"`
 }
+
+// ErrSessionPolicyNotApplied is returned by CreateAWSConfig for a config with a SessionPolicy whose credentials do
+// not come from an STS call that takes the policy.
+var ErrSessionPolicyNotApplied = errors.New("awsutil: session policy can only be applied to IRSA web identity or role-based credentials")
 
 // CreateAWSConfig creates an AWS config using the provided SessionConfig.
 // It supports both static credentials and role-based authentication.
@@ -104,6 +115,12 @@ func CreateAWSConfig(ctx context.Context, config *SessionConfig) (aws.Config, er
 	if err != nil {
 		return zero, fmt.Errorf("awsutil: failed to load AWS config: %w", err)
 	}
+	// Without a role, only the IRSA provider takes the policy. Static keys do not, nor do other sources of the SDK
+	// default chain, which prefers e.g. access keys in the environment to IRSA.
+	if config.SessionPolicy != "" && !config.RoleBasedAuth &&
+		!aws.IsCredentialsProvider(cfg.Credentials, (*stscreds.WebIdentityRoleProvider)(nil)) {
+		return zero, ErrSessionPolicyNotApplied
+	}
 	if share {
 		cfg.HTTPClient = httpClient
 		if err := useSharedCredentials(ctx, &cfg, httpClient, config, token); err != nil {
@@ -125,6 +142,10 @@ func webIdentityOptions(config *SessionConfig, token *exchangedToken) awsconfig.
 	return awsconfig.WithWebIdentityRoleCredentialOptions(func(o *stscreds.WebIdentityRoleOptions) {
 		if !config.RoleBasedAuth && config.RoleSessionName != "" {
 			o.RoleSessionName = config.RoleSessionName
+		}
+		// For role-based auth the IRSA identity is only the source; the policy limits the role session instead.
+		if !config.RoleBasedAuth && config.SessionPolicy != "" {
+			o.Policy = aws.String(config.SessionPolicy)
 		}
 		// The SDK also calls this before the options have a retriever, to validate them.
 		if token != nil && o.TokenRetriever != nil && o.TokenRetriever != stscreds.IdentityTokenRetriever(token) {
@@ -207,6 +228,7 @@ func stsRoutingOf(cfg aws.Config) stsRouting {
 // the environment has an IRSA token file. A named profile is excluded: the SDK prefers it to IRSA.
 func shareCredentials(config *SessionConfig) bool {
 	return !config.FreshCredentials &&
+		config.SessionPolicy == "" &&
 		config.SharedConfigProfile == "" &&
 		os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != "" &&
 		(config.RoleBasedAuth || !hasStaticKeys(config))
@@ -372,6 +394,9 @@ func newAssumeRoleProvider(client *sts.Client, config *SessionConfig) aws.Creden
 	return stscreds.NewAssumeRoleProvider(client, config.IAMRoleARN, func(o *stscreds.AssumeRoleOptions) {
 		o.ExternalID = aws.String(config.ExternalID)
 		o.RoleSessionName = roleSessionName(config)
+		if config.SessionPolicy != "" {
+			o.Policy = aws.String(config.SessionPolicy)
+		}
 	})
 }
 
