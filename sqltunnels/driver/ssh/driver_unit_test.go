@@ -589,16 +589,16 @@ func TestNewConnector(t *testing.T) {
 
 	t.Run("dials the ssh host through the dialer", func(t *testing.T) {
 		key, _ := newStubHook(t, nil)
-		var dialed atomic.Int64
-		connector, err := NewConnector(encode(t, key), &net.Dialer{Control: func(string, string, syscall.RawConn) error {
-			dialed.Add(1)
+		var dialed atomic.Value
+		connector, err := NewConnector(encode(t, key), &net.Dialer{Control: func(_, address string, _ syscall.RawConn) error {
+			dialed.Store(address)
 			return nil
 		}})
 		require.NoError(t, err)
 		db := sql.OpenDB(connector)
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 		require.NoError(t, db.Ping())
-		require.EqualValues(t, 1, dialed.Load())
+		require.Equal(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), dialed.Load(), "the dialer reaches the ssh host")
 	})
 
 	t.Run("dialer refuses the ssh host", func(t *testing.T) {

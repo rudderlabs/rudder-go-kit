@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,14 +109,14 @@ func Test_SSH_ListenAndForward(t *testing.T) {
 		echo := &echoServer{}
 		echo.Listen(t)
 
-		var dialed atomic.Int64
+		var dialed atomic.Value
 		config := tunnel.SSHConfig{
 			User:       "any",
 			Host:       "127.0.0.1",
 			Port:       sshPort,
 			PrivateKey: privateKey,
 			Dialer: &net.Dialer{Control: func(_, address string, _ syscall.RawConn) error {
-				dialed.Add(1)
+				dialed.Store(address)
 				return nil
 			}},
 			RemoteHost: "127.0.0.1",
@@ -125,7 +126,7 @@ func Test_SSH_ListenAndForward(t *testing.T) {
 		sshTunnel, err := tunnel.ListenAndForward(&config)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, sshTunnel.Close()) })
-		require.EqualValues(t, 1, dialed.Load())
+		require.Equal(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), dialed.Load(), "the dialer reaches the ssh host")
 
 		conn, err := net.Dial("tcp", sshTunnel.Addr())
 		require.NoError(t, err)

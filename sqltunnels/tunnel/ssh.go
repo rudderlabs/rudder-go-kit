@@ -13,6 +13,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sync/errgroup"
+
+	"github.com/rudderlabs/rudder-go-kit/internal/sshdial"
 )
 
 type SSHConfig struct {
@@ -64,7 +66,7 @@ func ListenAndForward(config *SSHConfig) (*SSH, error) {
 	}
 
 	endpoint := net.JoinHostPort(config.Host, strconv.Itoa(config.Port))
-	sshClient, err := dialSSH(config.Dialer, endpoint, &ssh.ClientConfig{
+	sshClient, err := sshdial.Dial(context.Background(), config.Dialer, endpoint, &ssh.ClientConfig{
 		User: config.User,
 		Auth: []ssh.AuthMethod{
 			ssh.PublicKeys(signer),
@@ -96,25 +98,6 @@ func ListenAndForward(config *SSHConfig) (*SSH, error) {
 	t.backgroundWG.Go(t.listen)
 
 	return t, nil
-}
-
-// dialSSH connects to the SSH host through d and performs the SSH handshake. When d is nil it uses ssh.Dial.
-func dialSSH(d *net.Dialer, addr string, config *ssh.ClientConfig) (*ssh.Client, error) {
-	if d == nil {
-		return ssh.Dial("tcp", addr, config)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), config.Timeout)
-	defer cancel()
-	conn, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	c, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return ssh.NewClient(c, chans, reqs), nil
 }
 
 func (t *SSH) Addr() string {
