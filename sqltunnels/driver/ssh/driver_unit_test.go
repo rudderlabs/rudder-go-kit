@@ -6,11 +6,13 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -571,5 +573,50 @@ func TestConnector_ConcurrentConnectAndClose(t *testing.T) {
 		require.Equal(t, int64(1), hook.connCloseCalls.Load())
 		require.Equal(t, int64(1), hook.closeCalls.Load())
 		require.Equal(t, int64(1), ft.closeCalls.Load())
+	})
+}
+
+func TestNewConnector(t *testing.T) {
+	privateKey, publicKey := testhelper.SSHKeyPairs(t)
+	sshPort := testhelper.SSHServer(t, publicKey)
+
+	encode := func(t *testing.T, key string) string {
+		cfg := Config{User: "any", Host: "127.0.0.1", Port: sshPort, PrivateKey: privateKey}
+		encoded, err := cfg.EncodeWithDSN(fmt.Sprintf("%s://user:pass@127.0.0.1:5432/%s", stubDriverName, key))
+		require.NoError(t, err)
+		return encoded
+	}
+
+	t.Run("dials the ssh host through the dialer", func(t *testing.T) {
+		key, _ := newStubHook(t, nil)
+		var dialed atomic.Int64
+		connector, err := NewConnector(encode(t, key), &net.Dialer{Control: func(string, string, syscall.RawConn) error {
+			dialed.Add(1)
+			return nil
+		}})
+		require.NoError(t, err)
+		db := sql.OpenDB(connector)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		require.NoError(t, db.Ping())
+		require.EqualValues(t, 1, dialed.Load())
+	})
+
+	t.Run("dialer refuses the ssh host", func(t *testing.T) {
+		key, _ := newStubHook(t, nil)
+		refused := errors.New("refused")
+		connector, err := NewConnector(encode(t, key), &net.Dialer{Control: func(string, string, syscall.RawConn) error {
+			return refused
+		}})
+		require.Nil(t, connector)
+		require.ErrorIs(t, err, refused)
+	})
+
+	t.Run("nil dialer behaves as the registered driver", func(t *testing.T) {
+		key, _ := newStubHook(t, nil)
+		connector, err := NewConnector(encode(t, key), nil)
+		require.NoError(t, err)
+		db := sql.OpenDB(connector)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		require.NoError(t, db.Ping())
 	})
 }
