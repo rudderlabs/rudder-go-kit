@@ -1,6 +1,7 @@
 package tunnel_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -98,6 +100,88 @@ func Test_SSH_ListenAndForward(t *testing.T) {
 
 		require.EqualError(t, err, fmt.Sprintf("server \"127.0.0.1:%d\" dial error: dial tcp 127.0.0.1:%d: connect: connection refused", port, port))
 		require.Nil(t, sshTunnel)
+	})
+
+	t.Run("dials the ssh host through the dialer", func(t *testing.T) {
+		privateKey, publicKey := testhelper.SSHKeyPairs(t)
+		sshPort := testhelper.SSHServer(t, publicKey)
+
+		echo := &echoServer{}
+		echo.Listen(t)
+
+		var dialed atomic.Int64
+		config := tunnel.SSHConfig{
+			User:       "any",
+			Host:       "127.0.0.1",
+			Port:       sshPort,
+			PrivateKey: privateKey,
+			Dialer: &net.Dialer{Control: func(_, address string, _ syscall.RawConn) error {
+				dialed.Add(1)
+				return nil
+			}},
+			RemoteHost: "127.0.0.1",
+			RemotePort: echo.Addr().(*net.TCPAddr).Port,
+		}
+
+		sshTunnel, err := tunnel.ListenAndForward(&config)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, sshTunnel.Close()) })
+		require.EqualValues(t, 1, dialed.Load())
+
+		conn, err := net.Dial("tcp", sshTunnel.Addr())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, conn.Close()) })
+		require.NoError(t, helloWorld(conn))
+	})
+
+	t.Run("dialer refuses the ssh host", func(t *testing.T) {
+		privateKey, publicKey := testhelper.SSHKeyPairs(t)
+		sshPort := testhelper.SSHServer(t, publicKey)
+
+		refused := errors.New("refused")
+		config := tunnel.SSHConfig{
+			User:       "any",
+			Host:       "127.0.0.1",
+			Port:       sshPort,
+			PrivateKey: privateKey,
+			Dialer: &net.Dialer{Control: func(string, string, syscall.RawConn) error {
+				return refused
+			}},
+			RemoteHost: "127.0.0.1",
+			RemotePort: freeport.GetPort(),
+		}
+
+		ignore := goleak.IgnoreCurrent()
+		t.Cleanup(func() { goleak.VerifyNone(t, ignore) })
+
+		sshTunnel, err := tunnel.ListenAndForward(&config)
+		require.Nil(t, sshTunnel)
+		require.ErrorIs(t, err, refused)
+	})
+
+	t.Run("a dialer without a timeout gets the connection timeout", func(t *testing.T) {
+		privateKey, publicKey := testhelper.SSHKeyPairs(t)
+		sshPort := testhelper.SSHServer(t, publicKey)
+
+		stop := errors.New("stop")
+		var deadline time.Time
+		config := tunnel.SSHConfig{
+			User:       "any",
+			Host:       "127.0.0.1",
+			Port:       sshPort,
+			PrivateKey: privateKey,
+			Dialer: &net.Dialer{ControlContext: func(ctx context.Context, _, _ string, _ syscall.RawConn) error {
+				deadline, _ = ctx.Deadline()
+				return stop
+			}},
+			RemoteHost: "127.0.0.1",
+			RemotePort: freeport.GetPort(),
+		}
+
+		start := time.Now()
+		_, err := tunnel.ListenAndForward(&config)
+		require.ErrorIs(t, err, stop)
+		require.WithinDuration(t, start.Add(10*time.Second), deadline, time.Second, "the dial is bounded by the connection timeout")
 	})
 
 	t.Run("host key callback rejects server", func(t *testing.T) {

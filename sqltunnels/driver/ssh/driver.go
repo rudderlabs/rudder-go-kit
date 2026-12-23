@@ -46,6 +46,15 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 	})
 }
 
+// NewConnector creates a connector for the encoded dsn, like the registered driver, but dials the SSH host through
+// dialer. A nil dialer behaves as the registered driver.
+func NewConnector(name string, dialer *net.Dialer) (driver.Connector, error) {
+	return (&Driver{}).openConnector(name, func(cfg *tunnel.SSHConfig) (sshTunnel, error) {
+		cfg.Dialer = dialer
+		return tunnel.ListenAndForward(cfg)
+	})
+}
+
 func (d *Driver) openConnector(name string, listen func(*tunnel.SSHConfig) (sshTunnel, error)) (driver.Connector, error) {
 	sshConfig := &Config{}
 	remoteHostDSN, err := sshConfig.DecodeFromDSN(name)
