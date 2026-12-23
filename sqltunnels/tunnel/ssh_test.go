@@ -1,6 +1,7 @@
 package tunnel_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -156,6 +157,31 @@ func Test_SSH_ListenAndForward(t *testing.T) {
 		sshTunnel, err := tunnel.ListenAndForward(&config)
 		require.Nil(t, sshTunnel)
 		require.ErrorIs(t, err, refused)
+	})
+
+	t.Run("a dialer without a timeout gets the connection timeout", func(t *testing.T) {
+		privateKey, publicKey := testhelper.SSHKeyPairs(t)
+		sshPort := testhelper.SSHServer(t, publicKey)
+
+		stop := errors.New("stop")
+		var deadline time.Time
+		config := tunnel.SSHConfig{
+			User:       "any",
+			Host:       "127.0.0.1",
+			Port:       sshPort,
+			PrivateKey: privateKey,
+			Dialer: &net.Dialer{ControlContext: func(ctx context.Context, _, _ string, _ syscall.RawConn) error {
+				deadline, _ = ctx.Deadline()
+				return stop
+			}},
+			RemoteHost: "127.0.0.1",
+			RemotePort: freeport.GetPort(),
+		}
+
+		start := time.Now()
+		_, err := tunnel.ListenAndForward(&config)
+		require.ErrorIs(t, err, stop)
+		require.WithinDuration(t, start.Add(10*time.Second), deadline, time.Second, "the dial is bounded by the connection timeout")
 	})
 
 	t.Run("host key callback rejects server", func(t *testing.T) {
