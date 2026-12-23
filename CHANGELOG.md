@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.94.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.93.0...v0.94.0) (2026-12-23)
+
+
+### Features
+
+* read and write json that may be compressed ([#1357](https://github.com/rudderlabs/rudder-go-kit/issues/1357)) ([f09444b](https://github.com/rudderlabs/rudder-go-kit/commit/f09444b980311a1b3cf4cac26bb46ff25a0b0156))
+
 ## [0.93.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.92.0...v0.93.0) (2026-12-23)
 
 
