@@ -19,6 +19,7 @@ import (
 
 	"github.com/rudderlabs/rudder-go-kit/etcdwatcher"
 	"github.com/rudderlabs/rudder-go-kit/jsonrs"
+	"github.com/rudderlabs/rudder-go-kit/zstdjson"
 )
 
 // WithMinDelay configures the minimum delay before acknowledging a request. Default is 100ms.
@@ -64,6 +65,7 @@ func NewMigrationAcker(ctx context.Context, g *errgroup.Group,
 ) *Builder[clustertypes.PartitionMigration] {
 	prefix := "/" + namespace + "/migration/request/"
 	b := newBuilder[clustertypes.PartitionMigration](ctx, g, client, prefix, nil, nil)
+	b.unmarshal = zstdjson.Unmarshal[clustertypes.PartitionMigration] // the orchestrator may compress large requests
 	b.mapFn = func(_ string, migration clustertypes.PartitionMigration) []ackEntry {
 		sourceNodes := lo.SliceToMap(migration.SourceNodes(), func(idx int) (int, struct{}) {
 			return idx, struct{}{}
@@ -148,6 +150,9 @@ func (b *Builder[T]) Start() error {
 	if b.filter != nil {
 		bld = bld.WithFilter(b.filter)
 	}
+	if b.unmarshal != nil {
+		bld = bld.WithValueUnmarshaller(b.unmarshal)
+	}
 	w, err := bld.Build()
 	if err != nil {
 		return fmt.Errorf("creating acker watcher: %w", err)
@@ -195,6 +200,8 @@ type Builder[T any] struct {
 	prefix string
 	mapFn  func(key string, value T) []ackEntry
 	filter func(*etcdwatcher.Event[T]) bool
+	// unmarshal overrides how the watcher unmarshals values, if set
+	unmarshal func([]byte, *T) error
 
 	eventListener func(key string, value T)
 	ackListener   func(ackKey string)
