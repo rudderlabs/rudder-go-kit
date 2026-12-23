@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.93.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.92.0...v0.93.0) (2026-12-23)
+
+
+### Features
+
+* accept a dialer for the ssh tunnel connection ([#1355](https://github.com/rudderlabs/rudder-go-kit/issues/1355)) ([d10b329](https://github.com/rudderlabs/rudder-go-kit/commit/d10b3295edf1d091d4fda9c58263a5606325d738))
+
 ## [0.92.0](https://github.com/rudderlabs/rudder-go-kit/compare/v0.91.2...v0.92.0) (2026-12-18)
 
 
