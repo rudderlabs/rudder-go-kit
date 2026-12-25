@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/credentials/endpointcreds"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	s3manager "github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -210,6 +211,13 @@ type credentialsKey struct {
 	roleBasedAuth                                    bool
 	iamRoleARN, externalID, roleSessionName, service string
 	roleSTS                                          stsRouting
+	// ECS container credentials identity, as the SDK default chain resolves it from the environment.
+	// The token file path and content (or the inline token, when no file is configured) decide which
+	// container credentials are shared; see sharedECSCredentialsFor.
+	container          bool
+	containerURI       string
+	containerTokenFile string
+	containerToken     [sha256.Size]byte
 }
 
 // stsRouting is where an STS client built from a config sends its requests.
@@ -225,13 +233,21 @@ func stsRoutingOf(cfg aws.Config) stsRouting {
 }
 
 // shareCredentials is true when the config uses the SDK default chain, directly or as the source of a role, and
-// the environment has an IRSA token file. A named profile is excluded: the SDK prefers it to IRSA.
+// the environment has an IRSA token file or ECS container credentials. A named profile is excluded: the SDK
+// prefers it to both.
 func shareCredentials(config *SessionConfig) bool {
 	return !config.FreshCredentials &&
 		config.SessionPolicy == "" &&
 		config.SharedConfigProfile == "" &&
-		os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != "" &&
+		(os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != "" || hasContainerCredentials()) &&
 		(config.RoleBasedAuth || !hasStaticKeys(config))
+}
+
+// hasContainerCredentials reports whether the SDK default chain can resolve ECS/container credentials from the
+// environment. The relative URI takes precedence over the full URI, matching the SDK's credential chain.
+func hasContainerCredentials() bool {
+	return os.Getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") != "" ||
+		os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI") != ""
 }
 
 // useSharedCredentials replaces cfg.Credentials, the SDK default chain, with shared credentials if that chain
@@ -249,6 +265,16 @@ func useSharedCredentials(ctx context.Context, cfg *aws.Config, httpClient *http
 			return nil
 		}
 		// Not shared: cfg.Credentials is the IRSA provider the SDK built for this config alone.
+	}
+	if aws.IsCredentialsProvider(cfg.Credentials, (*endpointcreds.Provider)(nil)) {
+		p, shared, err := sharedECSCredentialsFor(*cfg, config)
+		if err != nil {
+			return fmt.Errorf("awsutil: failed to create shared credentials: %w", err)
+		}
+		if shared {
+			cfg.Credentials = p
+			return nil
+		}
 	}
 	if config.RoleBasedAuth {
 		p, err := createV2CredentialsForRole(ctx, httpClient, config)
@@ -310,6 +336,50 @@ func sharedCredentialsFor(cfg aws.Config, config *SessionConfig, exchanged *exch
 	}).CredentialsProvider, true, nil
 }
 
+// sharedECSCredentialsFor returns the process-wide credentials for config: the ECS container identity, or the
+// role assumed with it. cfg is the config loaded for this caller, and cfg.Credentials the container credentials
+// provider the SDK built for it, so its token and endpoint are shared process-wide.
+func sharedECSCredentialsFor(cfg aws.Config, config *SessionConfig) (p aws.CredentialsProvider, shared bool, err error) {
+	if config.RoleBasedAuth && config.ExternalID == "" {
+		return nil, false, errExternalIDRequired
+	}
+	key := credentialsKey{container: true}
+	if relative := os.Getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"); relative != "" {
+		key.containerURI = "http://169.254.170.2" + relative
+	} else if full := os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI"); full != "" {
+		key.containerURI = full
+	} else {
+		return nil, false, nil
+	}
+	if tokenFile := os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"); tokenFile != "" {
+		token, err := os.ReadFile(tokenFile)
+		if err != nil {
+			return nil, false, nil
+		}
+		key.containerTokenFile = tokenFile
+		key.containerToken = sha256.Sum256(token)
+	} else if token := os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN"); token != "" {
+		key.containerToken = sha256.Sum256([]byte(token))
+	}
+
+	cfg.HTTPClient = sharedHTTPClient
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	source := getOrAddShared(key, func() sharedEntry { return sharedEntry{cfg.Credentials, nil} })
+	if !config.RoleBasedAuth {
+		return source.CredentialsProvider, true, nil
+	}
+	roleKey := key
+	roleKey.roleBasedAuth, roleKey.iamRoleARN, roleKey.externalID = true, config.IAMRoleARN, config.ExternalID
+	roleKey.roleSessionName, roleKey.service = config.RoleSessionName, config.Service
+	roleKey.roleSTS = stsRoutingOf(cfg)
+	cfg.Credentials = source.CredentialsProvider
+	return getOrAddShared(roleKey, func() sharedEntry {
+		role := newAssumeRoleProvider(sts.NewFromConfig(cfg), config)
+		return sharedEntry{aws.NewCredentialsCache(role, sharedExpiryWindow), nil}
+	}).CredentialsProvider, true, nil
+}
+
 // getOrAddShared needs sharedMu. newEntry must not block: credentials are fetched on first use, not here.
 //
 // An entry is reused only while its IRSA provider has read no other token than the one of the key. After that
@@ -317,7 +387,7 @@ func sharedCredentialsFor(cfg aws.Config, config *SessionConfig, exchanged *exch
 // already use it keep it.
 func getOrAddShared(key credentialsKey, newEntry func() sharedEntry) sharedEntry {
 	if v, ok := sharedCredentials.Get(key); ok {
-		if e := v.(sharedEntry); !e.token.retired.Load() {
+		if e := v.(sharedEntry); e.token == nil || !e.token.retired.Load() {
 			return e
 		}
 	}

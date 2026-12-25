@@ -15,6 +15,7 @@ import (
 	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/endpointcreds"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	lru "github.com/hashicorp/golang-lru"
 	"github.com/stretchr/testify/assert"
@@ -489,5 +490,146 @@ func TestCreateAWSConfigSessionPolicy(t *testing.T) {
 		_, err := CreateAWSConfig(t.Context(), &SessionConfig{Region: "us-east-1", SessionPolicy: policy})
 		require.ErrorIs(t, err, ErrSessionPolicyNotApplied)
 		require.Empty(t, sts.policiesOf("AssumeRoleWithWebIdentity"))
+	})
+}
+
+// fakeECS is the ECS container credentials endpoint. It counts requests and records the Authorization header of
+// each one, and responds with credentials whose access key ID identifies the ECS source identity.
+type fakeECS struct {
+	*httptest.Server
+	calls  atomic.Int32
+	mu     sync.Mutex
+	tokens []string
+}
+
+func newFakeECS(t *testing.T) *fakeECS {
+	f := &fakeECS{}
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.calls.Add(1)
+		f.mu.Lock()
+		f.tokens = append(f.tokens, r.Header.Get("Authorization"))
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"AccessKeyID":"ECSSOURCE","SecretAccessKey":"secret","Token":"token","Expiration":"2099-01-01T00:00:00Z"}`))
+	}))
+	t.Cleanup(f.Close)
+	return f
+}
+
+func (f *fakeECS) authTokens() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.tokens)
+}
+
+// ecsEnv sets the environment of an ECS task with container credentials at ecsURL, and STS at stsURL, with no
+// static keys, profile, or IRSA token file. It returns a path where a test may write an authorization token file.
+func ecsEnv(t *testing.T, ecsURL, stsURL string) string {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	for k, v := range map[string]string{
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI":     ecsURL,
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN":      "",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": "",
+		"AWS_WEB_IDENTITY_TOKEN_FILE":            "",
+		"AWS_ROLE_ARN":                           "",
+		"AWS_ENDPOINT_URL_STS":                   stsURL,
+		"AWS_PROFILE":                            "",
+		"AWS_ACCESS_KEY_ID":                      "",
+		"AWS_SECRET_ACCESS_KEY":                  "",
+		"AWS_SESSION_TOKEN":                      "",
+		"AWS_CONFIG_FILE":                        filepath.Join(dir, "config"),
+		"AWS_SHARED_CREDENTIALS_FILE":            filepath.Join(dir, "none"),
+	} {
+		t.Setenv(k, v)
+	}
+	return tokenFile
+}
+
+func TestCreateAWSConfigSharesECSContainerCredentials(t *testing.T) {
+	plain := SessionConfig{Region: "us-east-1", Service: "S3"}
+	role := SessionConfig{
+		Region: "us-east-1", Service: "S3", RoleBasedAuth: true,
+		IAMRoleARN: "arn:aws:iam::123456789012:role/customer", ExternalID: "workspace-1",
+	}
+
+	t.Run("one request for many configs", func(t *testing.T) {
+		ecs := newFakeECS(t)
+		ecsEnv(t, ecs.URL, "")
+		for i := 0; i < 3; i++ {
+			cfg, err := CreateAWSConfig(t.Context(), &plain)
+			require.NoError(t, err)
+			creds, err := cfg.Credentials.Retrieve(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, "ECSSOURCE", creds.AccessKeyID)
+			require.Equal(t, endpointcreds.ProviderName, creds.Source)
+		}
+		require.EqualValues(t, 1, ecs.calls.Load(), "container credentials are shared across configs")
+	})
+
+	t.Run("role-based auth shares the source and the assumed role", func(t *testing.T) {
+		sts := newFakeSTS(t)
+		ecs := newFakeECS(t)
+		ecsEnv(t, ecs.URL, sts.URL)
+
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		require.Equal(t, "workspace-1", retrieveAccessKeyID(t, role))
+		require.EqualValues(t, 1, ecs.calls.Load(), "one container credentials request for the shared source")
+		require.EqualValues(t, 1, sts.assumeRoleCalls.Load(), "one AssumeRole for the same role session")
+		require.Equal(t, []string{"ECSSOURCE"}, sts.assumeRoleSources)
+
+		other := role
+		other.ExternalID = "workspace-2"
+		require.Equal(t, "workspace-2", retrieveAccessKeyID(t, other))
+		require.EqualValues(t, 1, ecs.calls.Load(), "a new role session reuses the same ECS source identity")
+		require.EqualValues(t, 2, sts.assumeRoleCalls.Load())
+	})
+
+	t.Run("FreshCredentials is not shared", func(t *testing.T) {
+		ecs := newFakeECS(t)
+		ecsEnv(t, ecs.URL, "")
+		require.Equal(t, "ECSSOURCE", retrieveAccessKeyID(t, plain))
+		fresh := plain
+		fresh.FreshCredentials = true
+		require.Equal(t, "ECSSOURCE", retrieveAccessKeyID(t, fresh))
+		require.EqualValues(t, 2, ecs.calls.Load(), "FreshCredentials gets its own container credentials provider")
+	})
+
+	t.Run("static keys are not shared", func(t *testing.T) {
+		ecs := newFakeECS(t)
+		ecsEnv(t, ecs.URL, "")
+		require.Equal(t, "AKIASTATIC", retrieveAccessKeyID(t, SessionConfig{
+			Region: "us-east-1", AccessKeyID: "AKIASTATIC", AccessKey: "secret",
+		}))
+		require.Zero(t, ecs.calls.Load())
+	})
+
+	t.Run("inline auth token is part of the identity", func(t *testing.T) {
+		ecs := newFakeECS(t)
+		ecsEnv(t, ecs.URL, "")
+		t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "token-a")
+		retrieveAccessKeyID(t, plain)
+		retrieveAccessKeyID(t, plain)
+		require.Equal(t, []string{"token-a"}, ecs.authTokens(), "configs with the same token share credentials")
+
+		t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "token-b")
+		retrieveAccessKeyID(t, plain)
+		require.Equal(t, []string{"token-a", "token-b"}, ecs.authTokens(), "a new token uses a new container credentials provider")
+	})
+
+	t.Run("auth token file content is part of the identity", func(t *testing.T) {
+		ecs := newFakeECS(t)
+		tokenFile := ecsEnv(t, ecs.URL, "")
+		require.NoError(t, os.WriteFile(tokenFile, []byte("file-token-a"), 0o600))
+		t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", tokenFile)
+
+		retrieveAccessKeyID(t, plain)
+		retrieveAccessKeyID(t, plain)
+		require.Equal(t, []string{"file-token-a"}, ecs.authTokens())
+
+		require.NoError(t, os.WriteFile(tokenFile, []byte("file-token-b"), 0o600))
+		retrieveAccessKeyID(t, plain)
+		require.Equal(t, []string{"file-token-a", "file-token-b"}, ecs.authTokens(), "a rotated token file uses a new container credentials provider")
 	})
 }
